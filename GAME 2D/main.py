@@ -5,6 +5,15 @@ import math
 import random
 import asyncio
 import pygame
+try:
+    import platform as _platform
+    IS_WEB = sys.platform == "emscripten"
+    IS_TOUCH_DEVICE = bool(
+        _platform.window.matchMedia("(pointer: coarse)").matches
+    ) if IS_WEB else False
+except Exception:
+    IS_WEB = False
+    IS_TOUCH_DEVICE = False
 
 # ---------------------------------------------------------------------------
 # Initialization & Paths
@@ -74,7 +83,25 @@ gameover_high_font = make_font(["Arial"], 24, bold=True)
 HIGHSCORE_FILE = asset_path("highscore.json")
 
 
+def _web_storage():
+    if not IS_WEB:
+        return None
+    try:
+        import platform
+        return platform.window.localStorage
+    except Exception:
+        return None
+
+
 def load_high_score():
+    storage = _web_storage()
+    if storage is not None:
+        try:
+            saved = storage.getItem("last_knight_high_score")
+            if saved is not None:
+                return int(saved)
+        except Exception:
+            pass
     try:
         with open(HIGHSCORE_FILE, "r", encoding="utf-8") as file:
             data = json.load(file)
@@ -84,6 +111,12 @@ def load_high_score():
 
 
 def save_high_score(value):
+    storage = _web_storage()
+    if storage is not None:
+        try:
+            storage.setItem("last_knight_high_score", str(int(value)))
+        except Exception:
+            pass
     try:
         with open(HIGHSCORE_FILE, "w", encoding="utf-8") as file:
             json.dump({"high_score": int(value)}, file)
@@ -557,7 +590,7 @@ class Fighter:
             self.anim_timer = 0.0
         self.animation_cooldown = cooldown
 
-    def update(self, dt, keys, particles, afterimages):
+    def update(self, dt, keys, particles, afterimages, touch_dir=0):
         # Smooth health bar interpolation
         self.display_health += (self.health - self.display_health) * min(1.0, dt * 10.0)
         if self.hurt_flash_timer > 0:
@@ -618,9 +651,9 @@ class Fighter:
                 self.vx = self.direction * 110.0
                 self.change_animation(idle_frames, cooldown=0.13)
         else:
-            # Horizontal movement (Arrow keys OR A/D)
-            move_left = keys[pygame.K_LEFT] or keys[pygame.K_a]
-            move_right = keys[pygame.K_RIGHT] or keys[pygame.K_d]
+            # Horizontal movement (Arrow keys OR A/D OR mobile hold left/right)
+            move_left = keys[pygame.K_LEFT] or keys[pygame.K_a] or touch_dir < 0
+            move_right = keys[pygame.K_RIGHT] or keys[pygame.K_d] or touch_dir > 0
             move_dir = (1 if move_right else 0) - (1 if move_left else 0)
 
             if move_dir != 0:
@@ -1072,6 +1105,19 @@ settings = {
     "difficulty_idx": 1,
 }
 
+# ---------------------------------------------------------------------------
+# Mobile Touch Controls (active only on touch devices, desktop untouched)
+# ---------------------------------------------------------------------------
+MOBILE_CONTROLS = IS_TOUCH_DEVICE
+MOBILE_SWIPE_DIST = 46
+MOBILE_DOUBLE_TAP_WINDOW = 0.32
+MOBILE_DOUBLE_TAP_DIST = 95
+mobile_touches = {}
+mobile_move_dir = 0
+mobile_last_tap_time = -10.0
+mobile_last_tap_pos = (0.0, 0.0)
+mobile_last_finger_time = -10.0
+
 
 def apply_audio_settings():
     if not AUDIO_AVAILABLE:
@@ -1413,6 +1459,8 @@ def draw_arena(ox=0, oy=0):
             bs = hud_small_font.render(wave_banner_sub, True, WHITE)
             bs.set_alpha(alpha)
             screen.blit(bs, bs.get_rect(center=(WIDTH // 2, 190)))
+
+    draw_mobile_controls_hint()
 
 
 def draw_loading_screen(dt):
@@ -1816,6 +1864,118 @@ def activate_gameover_item(idx):
 
 
 # ---------------------------------------------------------------------------
+# Mobile Gesture Handlers:
+#   Hold left / right half of screen  -> move
+#   Swipe left / right                -> slash in that direction
+#   Double tap                        -> dash
+#   Swipe up                          -> jump
+# ---------------------------------------------------------------------------
+def _mobile_recompute_dir():
+    global mobile_move_dir
+    if not mobile_touches:
+        mobile_move_dir = 0
+        return
+    latest = max(mobile_touches.values(), key=lambda t: t["start_time"])
+    mobile_move_dir = 1 if latest["x"] >= WIDTH / 2 else -1
+
+
+def mobile_touch_down(touch_key, x, y, now):
+    global MOBILE_CONTROLS, mobile_last_tap_time, mobile_last_tap_pos, pause_selected
+    global game_state, boss, pending_boss_wave, char_cursor, char_return_action
+    MOBILE_CONTROLS = True
+    if game_state != "playing":
+        return
+
+    # HUD pause / reset buttons (also prevents synthetic mouse events from double-firing)
+    if hud_pause_rect.collidepoint((int(x), int(y))):
+        pause_selected = 0
+        game_state = "paused"
+        return
+    if hud_reset_rect.collidepoint((int(x), int(y))):
+        player.high_score = 0
+        save_high_score(0)
+        player.reset()
+        skeletons.clear()
+        boss = None
+        pending_boss_wave = False
+        pickups.clear()
+        start_wave(1)
+        char_cursor = selected_character_idx
+        char_return_action = "begin_match"
+        game_state = "characters"
+        return
+
+    side = 1 if x >= WIDTH / 2 else -1
+    mobile_touches[touch_key] = {
+        "start_x": x, "start_y": y, "x": x, "y": y,
+        "start_time": now, "swipe_x": x, "swipe_y": y,
+    }
+    _mobile_recompute_dir()
+
+    # Double tap -> dash
+    if (now - mobile_last_tap_time <= MOBILE_DOUBLE_TAP_WINDOW
+            and math.hypot(x - mobile_last_tap_pos[0], y - mobile_last_tap_pos[1]) <= MOBILE_DOUBLE_TAP_DIST):
+        player.direction = side
+        player.start_dash()
+        mobile_last_tap_time = -10.0
+    else:
+        mobile_last_tap_time = now
+        mobile_last_tap_pos = (x, y)
+
+
+def mobile_touch_move(touch_key, x, y, now):
+    if touch_key not in mobile_touches or game_state != "playing":
+        return
+    t = mobile_touches[touch_key]
+    t["x"], t["y"] = x, y
+    _mobile_recompute_dir()
+
+    dx = x - t["swipe_x"]
+    dy = y - t["swipe_y"]
+    if math.hypot(dx, dy) < MOBILE_SWIPE_DIST:
+        return
+
+    if abs(dx) >= abs(dy) * 1.05:
+        player.direction = 1 if dx > 0 else -1
+        player.start_attack()
+    elif dy < 0:
+        player.queue_jump()
+    else:
+        return
+    t["swipe_x"], t["swipe_y"] = x, y
+
+
+def mobile_touch_up(touch_key, x, y, now):
+    if touch_key not in mobile_touches:
+        return
+    t = mobile_touches.pop(touch_key)
+    if game_state == "playing":
+        # Catch very fast flicks with few/no FINGERMOTION events
+        dx = x - t["swipe_x"]
+        dy = y - t["swipe_y"]
+        if math.hypot(dx, dy) >= MOBILE_SWIPE_DIST:
+            if abs(dx) >= abs(dy) * 1.05:
+                player.direction = 1 if dx > 0 else -1
+                player.start_attack()
+            elif dy < 0:
+                player.queue_jump()
+    _mobile_recompute_dir()
+
+
+def draw_mobile_controls_hint():
+    if not MOBILE_CONTROLS or game_state != "playing":
+        return
+    panel = pygame.Surface((WIDTH - 40, 30), pygame.SRCALPHA)
+    pygame.draw.rect(panel, (10, 12, 22, 140), (0, 0, panel.get_width(), panel.get_height()), border_radius=8)
+    screen.blit(panel, (20, HEIGHT - 40))
+    txt = hud_small_font.render(
+        "HOLD LEFT / RIGHT: MOVE  |  SWIPE LEFT / RIGHT: SLASH  |  DOUBLE TAP: DASH  |  SWIPE UP: JUMP",
+        True, (215, 220, 235),
+    )
+    screen.blit(txt, txt.get_rect(center=(WIDTH // 2, HEIGHT - 25)))
+
+
+# ---------------------------------------------------------------------------
 # Main Loop (async for desktop & pygbag web/mobile compatibility)
 # ---------------------------------------------------------------------------
 async def main():
@@ -1826,6 +1986,8 @@ async def main():
     global skeletons, pickups, particles, popups, afterimages
     global last_kill_x, shake_timer, shake_intensity
     global fade_alpha, fade_dir, fade_callback
+    global MOBILE_CONTROLS, mobile_touches, mobile_move_dir
+    global mobile_last_tap_time, mobile_last_tap_pos, mobile_last_finger_time
 
     clock = pygame.time.Clock()
     running = True
@@ -1834,10 +1996,41 @@ async def main():
     while running:
         dt = min(clock.tick(FPS) / 1000.0, 0.05)
 
+        if game_state != "playing" and mobile_touches:
+            mobile_touches.clear()
+            mobile_move_dir = 0
+            mobile_last_tap_time = -10.0
+
         for event in pygame.event.get():
+            now = pygame.time.get_ticks() / 1000.0
+
             if event.type == pygame.QUIT:
                 running = False
                 break
+
+            # Mobile finger events (pygbag coordinates are normalized 0..1)
+            if event.type == pygame.FINGERDOWN:
+                MOBILE_CONTROLS = True
+                mobile_last_finger_time = now
+                mobile_touch_down(event.finger_id, event.x * WIDTH, event.y * HEIGHT, now)
+                continue
+
+            if event.type == pygame.FINGERMOTION:
+                if MOBILE_CONTROLS:
+                    mobile_last_finger_time = now
+                    mobile_touch_move(event.finger_id, event.x * WIDTH, event.y * HEIGHT, now)
+                continue
+
+            if event.type == pygame.FINGERUP:
+                if MOBILE_CONTROLS:
+                    mobile_last_finger_time = now
+                    mobile_touch_up(event.finger_id, event.x * WIDTH, event.y * HEIGHT, now)
+                continue
+
+            # Fallback for browsers that emit only touch-generated mouse events
+            if event.type == pygame.MOUSEMOTION and game_state == "playing" and MOBILE_CONTROLS and getattr(event, "touch", False):
+                mobile_touch_move("mouse", event.pos[0], event.pos[1], now)
+                continue
 
             # Mouse hover & click support for active menu screens
             if event.type == pygame.MOUSEMOTION and active_rects:
@@ -1854,7 +2047,21 @@ async def main():
                         elif game_state == "game_over":
                             gameover_selected = i
 
+            if event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+                if game_state == "playing" and MOBILE_CONTROLS and "mouse" in mobile_touches and getattr(event, "touch", False):
+                    mobile_touch_up("mouse", event.pos[0], event.pos[1], now)
+                    continue
+
             if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                if game_state == "playing" and MOBILE_CONTROLS and (
+                    getattr(event, "touch", False) or now - mobile_last_finger_time < 0.25
+                ):
+                    # Synthetic mouse event created by a finger touch; gestures already handled
+                    continue
+                if game_state == "playing" and IS_TOUCH_DEVICE and not MOBILE_CONTROLS and getattr(event, "touch", False):
+                    MOBILE_CONTROLS = True
+                    mobile_touch_down("mouse", event.pos[0], event.pos[1], now)
+                    continue
                 if game_state == "playing":
                     if hud_pause_rect.collidepoint(event.pos):
                         pause_selected = 0
@@ -2039,7 +2246,7 @@ async def main():
                         wave_banner_sub = "Grab the Heart for +25 HP!"
 
             keys = pygame.key.get_pressed()
-            player.update(dt, keys, particles, afterimages)
+            player.update(dt, keys, particles, afterimages, touch_dir=mobile_move_dir)
 
             # Boss combat & update
             if boss is not None:
