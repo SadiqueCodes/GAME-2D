@@ -20,7 +20,12 @@ except Exception:
 # ---------------------------------------------------------------------------
 pygame.init()
 try:
-    pygame.mixer.init()
+    if IS_WEB:
+        # Larger buffer + explicit 44100 Hz avoids audio dropouts / resampling
+        # glitches in pygbag's Web Audio backend on mobile browsers.
+        pygame.mixer.init(frequency=44100, size=-16, channels=2, buffer=4096)
+    else:
+        pygame.mixer.init()
     AUDIO_AVAILABLE = True
 except pygame.error:
     AUDIO_AVAILABLE = False
@@ -35,7 +40,7 @@ def asset_path(*parts):
 WIDTH = 1000
 HEIGHT = 600
 GROUND_Y = 340
-FPS = 120
+FPS = 60 if IS_WEB else 120
 
 screen = pygame.display.set_mode((WIDTH, HEIGHT))
 pygame.display.set_caption("THE LAST KNIGHT")
@@ -271,7 +276,7 @@ boss_hit_sound = None
 
 if AUDIO_AVAILABLE:
     try:
-        pygame.mixer.music.load(asset_path("background", "background_music.ogg"))
+        pygame.mixer.music.load(asset_path("background", "background_music.mp3"))
         pygame.mixer.music.set_volume(0.6)
         pygame.mixer.music.play(-1)
     except pygame.error:
@@ -286,10 +291,10 @@ if AUDIO_AVAILABLE:
         except pygame.error:
             return None
 
-    slash_sound = _load_sfx("dragon-studio-violent-sword-slice-2-393841.ogg")
-    boss_growl_sound = _load_sfx("dragon-studio-monster-growl-390285.ogg")
-    hero_hit_sound = _load_sfx("universfield-dramatic-death-collapse-352720.ogg")
-    boss_hit_sound = _load_sfx("phatphrogstudio-monster-demon-voice-death-defeat-scream-582531.ogg")
+    slash_sound = _load_sfx("dragon-studio-violent-sword-slice-2-393841.mp3")
+    boss_growl_sound = _load_sfx("dragon-studio-monster-growl-390285.mp3")
+    hero_hit_sound = _load_sfx("universfield-dramatic-death-collapse-352720.mp3")
+    boss_hit_sound = _load_sfx("phatphrogstudio-monster-demon-voice-death-defeat-scream-582531.mp3")
 
 
 def play_sfx(sound, restart=False):
