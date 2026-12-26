@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <title>THE LAST KNIGHT</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #0b0c14;
+      overflow: hidden;
+      touch-action: none;
+      font-family: Georgia, Arial, sans-serif;
+      color: #f5f5f5;
+    }
+    #canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      object-fit: contain;
+      margin: auto;
+    }
+    .mobile-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 9999;
+      background: rgba(10, 12, 22, 0.94);
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 24px;
+    }
+    .mobile-overlay.active {
+      display: flex;
+    }
+    .phone-icon {
+      width: 56px;
+      height: 92px;
+      border: 3px solid #f0c350;
+      border-radius: 10px;
+      margin-bottom: 20px;
+      position: relative;
+      animation: rotatePhone 1.8s ease-in-out infinite;
+    }
+    .phone-icon::after {
+      content: "";
+      position: absolute;
+      bottom: 7px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #f0c350;
+    }
+    @keyframes rotatePhone {
+      0%, 20% { transform: rotate(0deg); }
+      55%, 85% { transform: rotate(-90deg); }
+      100% { transform: rotate(0deg); }
+    }
+    .overlay-title {
+      font-size: 24px;
+      font-weight: bold;
+      color: #ffe178;
+      margin-bottom: 10px;
+    }
+    .overlay-sub {
+      font-size: 15px;
+      color: #c5cbe0;
+      max-width: 320px;
+      margin-bottom: 22px;
+    }
+    .fs-btn {
+      background: linear-gradient(180deg, #f0c350, #c89328);
+      color: #12141e;
+      border: none;
+      border-radius: 10px;
+      padding: 14px 28px;
+      font-size: 17px;
+      font-weight: bold;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="canvas" oncontextmenu="event.preventDefault()" tabindex="1"></canvas>
+
+  <!-- Shown on mobile when phone is held vertically -->
+  <div id="rotate-overlay" class="mobile-overlay">
+    <div class="phone-icon"></div>
+    <div class="overlay-title">ROTATE YOUR PHONE</div>
+    <div class="overlay-sub">Please turn your device horizontally (landscape mode) to play The Last Knight.</div>
+  </div>
+
+  <!-- Shown on mobile in landscape to enter fullscreen on tap -->
+  <div id="fullscreen-overlay" class="mobile-overlay">
+    <div class="overlay-title">READY FOR BATTLE</div>
+    <div class="overlay-sub">Tap below to play in horizontal fullscreen mode.</div>
+    <button id="enter-fs-btn" class="fs-btn">ENTER FULLSCREEN</button>
+  </div>
+
+  <script>
+    const isMobile = /Android|iPhone|iPad|iPod|Mobi/i.test(navigator.userAgent) ||
+      (navigator.maxTouchPoints > 1 && window.innerWidth < 1024);
+
+    const rotateOverlay = document.getElementById("rotate-overlay");
+    const fsOverlay = document.getElementById("fullscreen-overlay");
+    const fsBtn = document.getElementById("enter-fs-btn");
+
+    function inFullscreen() {
+      return !!(document.fullscreenElement || document.webkitFullscreenElement);
+    }
+
+    async function enterLandscapeFullscreen() {
+      const el = document.documentElement;
+      try {
+        if (el.requestFullscreen) await el.requestFullscreen();
+        else if (el.webkitRequestFullscreen) await el.webkitRequestFullscreen();
+      } catch (_) {}
+      try {
+        if (screen.orientation && screen.orientation.lock) {
+          await screen.orientation.lock("landscape");
+        }
+      } catch (_) {}
+      updateMobileUI();
+    }
+
+    function updateMobileUI() {
+      if (!isMobile) return;
+      const isPortrait = window.innerHeight > window.innerWidth;
+      if (isPortrait) {
+        rotateOverlay.classList.add("active");
+        fsOverlay.classList.remove("active");
+      } else {
+        rotateOverlay.classList.remove("active");
+        if (!inFullscreen()) {
+          fsOverlay.classList.add("active");
+        } else {
+          fsOverlay.classList.remove("active");
+        }
+      }
+    }
+
+    fsBtn.addEventListener("click", enterLandscapeFullscreen);
+    window.addEventListener("resize", updateMobileUI);
+    window.addEventListener("orientationchange", updateMobileUI);
+    document.addEventListener("fullscreenchange", updateMobileUI);
+    updateMobileUI();
+  </script>
+</body>
+</html>

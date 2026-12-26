@@ -1,7 +1,9 @@
 import os
+import sys
 import json
 import math
 import random
+import asyncio
 import pygame
 
 # ---------------------------------------------------------------------------
@@ -251,10 +253,10 @@ if AUDIO_AVAILABLE:
         except pygame.error:
             return None
 
-    slash_sound = _load_sfx("dragon-studio-violent-sword-slice-2-393841.mp3")
-    boss_growl_sound = _load_sfx("dragon-studio-monster-growl-390285.mp3")
-    hero_hit_sound = _load_sfx("universfield-dramatic-death-collapse-352720.mp3")
-    boss_hit_sound = _load_sfx("phatphrogstudio-monster-demon-voice-death-defeat-scream-582531.mp3")
+    slash_sound = _load_sfx("dragon-studio-violent-sword-slice-2-393841.ogg")
+    boss_growl_sound = _load_sfx("dragon-studio-monster-growl-390285.ogg")
+    hero_hit_sound = _load_sfx("universfield-dramatic-death-collapse-352720.ogg")
+    boss_hit_sound = _load_sfx("phatphrogstudio-monster-demon-voice-death-defeat-scream-582531.ogg")
 
 
 def play_sfx(sound, restart=False):
@@ -1814,375 +1816,389 @@ def activate_gameover_item(idx):
 
 
 # ---------------------------------------------------------------------------
-# Main Loop
+# Main Loop (async for desktop & pygbag web/mobile compatibility)
 # ---------------------------------------------------------------------------
-clock = pygame.time.Clock()
-running = True
-active_rects = []
+async def main():
+    global running, game_state, home_selected, char_cursor, char_return_action
+    global pause_selected, menu_selected, gameover_selected
+    global wave_banner_timer, wave_banner_title, wave_banner_sub, wave_between_timer
+    global spawn_timer, wave_killed_count, boss, pending_boss_wave
+    global skeletons, pickups, particles, popups, afterimages
+    global last_kill_x, shake_timer, shake_intensity
+    global fade_alpha, fade_dir, fade_callback
 
-while running:
-    dt = min(clock.tick(FPS) / 1000.0, 0.05)
+    clock = pygame.time.Clock()
+    running = True
+    active_rects = []
 
-    for event in pygame.event.get():
-        if event.type == pygame.QUIT:
-            running = False
-            break
+    while running:
+        dt = min(clock.tick(FPS) / 1000.0, 0.05)
 
-        # Mouse hover & click support for active menu screens
-        if event.type == pygame.MOUSEMOTION and active_rects:
-            for i, r in enumerate(active_rects):
-                if r.collidepoint(event.pos):
-                    if game_state == "home":
-                        home_selected = i
-                    elif game_state == "characters":
-                        char_cursor = i
-                    elif game_state == "paused":
-                        pause_selected = i
-                    elif game_state == "menu":
-                        menu_selected = i
-                    elif game_state == "game_over":
-                        gameover_selected = i
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                running = False
+                break
 
-        if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-            if game_state == "playing":
-                if hud_pause_rect.collidepoint(event.pos):
-                    pause_selected = 0
-                    game_state = "paused"
-                elif hud_reset_rect.collidepoint(event.pos):
-                    player.high_score = 0
-                    save_high_score(0)
-                    player.reset()
-                    skeletons.clear()
-                    boss = None
-                    pending_boss_wave = False
-                    pickups.clear()
-                    start_wave(1)
-                    char_cursor = selected_character_idx
-                    char_return_action = "begin_match"
-                    game_state = "characters"
-            elif game_state == "characters" and char_back_rect.collidepoint(event.pos):
-                if char_return_action == "begin_match":
-                    char_return_action = "home"
-                    game_state = "playing"
-                else:
-                    start_transition("home")
-            else:
+            # Mouse hover & click support for active menu screens
+            if event.type == pygame.MOUSEMOTION and active_rects:
                 for i, r in enumerate(active_rects):
                     if r.collidepoint(event.pos):
                         if game_state == "home":
-                            running = activate_home_item(i)
+                            home_selected = i
                         elif game_state == "characters":
                             char_cursor = i
-                            select_character(i)
-                            if char_return_action == "begin_match":
-                                char_return_action = "home"
-                                begin_new_match(with_loading=False)
-                            else:
-                                start_transition("home")
                         elif game_state == "paused":
-                            activate_pause_item(i)
+                            pause_selected = i
                         elif game_state == "menu":
-                            if i in menu_arrow_rects:
-                                left_rect, right_rect = menu_arrow_rects[i]
-                                if left_rect.collidepoint(event.pos):
-                                    adjust_menu_item(i, -1)
-                                elif right_rect.collidepoint(event.pos):
-                                    adjust_menu_item(i, 1)
-                            else:
-                                activate_menu_item(i)
+                            menu_selected = i
                         elif game_state == "game_over":
-                            running = activate_gameover_item(i)
-                        break
+                            gameover_selected = i
 
-        # Keyboard controls
-        if event.type == pygame.KEYDOWN:
-            if game_state == "playing":
-                if event.key in (pygame.K_ESCAPE, pygame.K_p):
-                    pause_selected = 0
-                    game_state = "paused"
-                elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_e):
-                    player.start_attack()
-                elif event.key in (pygame.K_UP, pygame.K_w, pygame.K_SPACE):
-                    player.queue_jump()
-                elif event.key in (pygame.K_q, pygame.K_LSHIFT, pygame.K_RSHIFT):
-                    player.start_dash()
-
-            elif game_state == "home":
-                if event.key in (pygame.K_UP, pygame.K_w):
-                    home_selected = (home_selected - 1) % len(home_items)
-                elif event.key in (pygame.K_DOWN, pygame.K_s):
-                    home_selected = (home_selected + 1) % len(home_items)
-                elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
-                    running = activate_home_item(home_selected)
-
-            elif game_state == "characters":
-                if event.key == pygame.K_ESCAPE:
+            if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                if game_state == "playing":
+                    if hud_pause_rect.collidepoint(event.pos):
+                        pause_selected = 0
+                        game_state = "paused"
+                    elif hud_reset_rect.collidepoint(event.pos):
+                        player.high_score = 0
+                        save_high_score(0)
+                        player.reset()
+                        skeletons.clear()
+                        boss = None
+                        pending_boss_wave = False
+                        pickups.clear()
+                        start_wave(1)
+                        char_cursor = selected_character_idx
+                        char_return_action = "begin_match"
+                        game_state = "characters"
+                elif game_state == "characters" and char_back_rect.collidepoint(event.pos):
                     if char_return_action == "begin_match":
                         char_return_action = "home"
                         game_state = "playing"
                     else:
                         start_transition("home")
-                elif event.key in (pygame.K_LEFT, pygame.K_a):
-                    char_cursor = (char_cursor - 1) % len(CHARACTER_PACKS)
-                elif event.key in (pygame.K_RIGHT, pygame.K_d):
-                    char_cursor = (char_cursor + 1) % len(CHARACTER_PACKS)
-                elif event.key in (pygame.K_UP, pygame.K_w):
-                    char_cursor = (char_cursor - 5) % len(CHARACTER_PACKS)
-                elif event.key in (pygame.K_DOWN, pygame.K_s):
-                    char_cursor = (char_cursor + 5) % len(CHARACTER_PACKS)
-                elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
-                    select_character(char_cursor)
-                    if char_return_action == "begin_match":
-                        char_return_action = "home"
-                        begin_new_match(with_loading=False)
+                else:
+                    for i, r in enumerate(active_rects):
+                        if r.collidepoint(event.pos):
+                            if game_state == "home":
+                                running = activate_home_item(i)
+                            elif game_state == "characters":
+                                char_cursor = i
+                                select_character(i)
+                                if char_return_action == "begin_match":
+                                    char_return_action = "home"
+                                    begin_new_match(with_loading=False)
+                                else:
+                                    start_transition("home")
+                            elif game_state == "paused":
+                                activate_pause_item(i)
+                            elif game_state == "menu":
+                                if i in menu_arrow_rects:
+                                    left_rect, right_rect = menu_arrow_rects[i]
+                                    if left_rect.collidepoint(event.pos):
+                                        adjust_menu_item(i, -1)
+                                    elif right_rect.collidepoint(event.pos):
+                                        adjust_menu_item(i, 1)
+                                else:
+                                    activate_menu_item(i)
+                            elif game_state == "game_over":
+                                running = activate_gameover_item(i)
+                            break
+
+            # Keyboard controls
+            if event.type == pygame.KEYDOWN:
+                if game_state == "playing":
+                    if event.key in (pygame.K_ESCAPE, pygame.K_p):
+                        pause_selected = 0
+                        game_state = "paused"
+                    elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_e):
+                        player.start_attack()
+                    elif event.key in (pygame.K_UP, pygame.K_w, pygame.K_SPACE):
+                        player.queue_jump()
+                    elif event.key in (pygame.K_q, pygame.K_LSHIFT, pygame.K_RSHIFT):
+                        player.start_dash()
+
+                elif game_state == "home":
+                    if event.key in (pygame.K_UP, pygame.K_w):
+                        home_selected = (home_selected - 1) % len(home_items)
+                    elif event.key in (pygame.K_DOWN, pygame.K_s):
+                        home_selected = (home_selected + 1) % len(home_items)
+                    elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
+                        running = activate_home_item(home_selected)
+
+                elif game_state == "characters":
+                    if event.key == pygame.K_ESCAPE:
+                        if char_return_action == "begin_match":
+                            char_return_action = "home"
+                            game_state = "playing"
+                        else:
+                            start_transition("home")
+                    elif event.key in (pygame.K_LEFT, pygame.K_a):
+                        char_cursor = (char_cursor - 1) % len(CHARACTER_PACKS)
+                    elif event.key in (pygame.K_RIGHT, pygame.K_d):
+                        char_cursor = (char_cursor + 1) % len(CHARACTER_PACKS)
+                    elif event.key in (pygame.K_UP, pygame.K_w):
+                        char_cursor = (char_cursor - 5) % len(CHARACTER_PACKS)
+                    elif event.key in (pygame.K_DOWN, pygame.K_s):
+                        char_cursor = (char_cursor + 5) % len(CHARACTER_PACKS)
+                    elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
+                        select_character(char_cursor)
+                        if char_return_action == "begin_match":
+                            char_return_action = "home"
+                            begin_new_match(with_loading=False)
+                        else:
+                            start_transition("home")
+
+                elif game_state == "paused":
+                    if event.key in (pygame.K_ESCAPE, pygame.K_p):
+                        game_state = "playing"
+                    elif event.key in (pygame.K_UP, pygame.K_w):
+                        pause_selected = (pause_selected - 1) % len(pause_items)
+                    elif event.key in (pygame.K_DOWN, pygame.K_s):
+                        pause_selected = (pause_selected + 1) % len(pause_items)
+                    elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
+                        activate_pause_item(pause_selected)
+
+                elif game_state == "menu":
+                    if event.key == pygame.K_ESCAPE:
+                        activate_menu_item(4)
+                    elif event.key in (pygame.K_UP, pygame.K_w):
+                        menu_selected = (menu_selected - 1) % len(menu_items)
+                    elif event.key in (pygame.K_DOWN, pygame.K_s):
+                        menu_selected = (menu_selected + 1) % len(menu_items)
+                    elif event.key in (pygame.K_LEFT, pygame.K_a):
+                        adjust_menu_item(menu_selected, -1)
+                    elif event.key in (pygame.K_RIGHT, pygame.K_d):
+                        adjust_menu_item(menu_selected, 1)
+                    elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
+                        activate_menu_item(menu_selected)
+
+                elif game_state == "game_over":
+                    if event.key in (pygame.K_UP, pygame.K_w):
+                        gameover_selected = (gameover_selected - 1) % len(gameover_items)
+                    elif event.key in (pygame.K_DOWN, pygame.K_s):
+                        gameover_selected = (gameover_selected + 1) % len(gameover_items)
+                    elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
+                        running = activate_gameover_item(gameover_selected)
+
+        if not running:
+            break
+
+        # -----------------------------------------------------------------------
+        # Update & Render Current Screen
+        # -----------------------------------------------------------------------
+        active_rects = []
+
+        if game_state == "loading":
+            draw_loading_screen(dt)
+
+        elif game_state == "home":
+            active_rects = draw_home_screen(dt)
+
+        elif game_state == "characters":
+            active_rects = draw_characters_screen(dt)
+
+        elif game_state == "paused":
+            active_rects = draw_pause_screen(dt)
+
+        elif game_state == "menu":
+            active_rects = draw_menu_screen(dt)
+
+        elif game_state == "game_over":
+            active_rects = draw_game_over_screen(dt)
+
+        elif game_state == "playing":
+            if wave_banner_timer > 0:
+                wave_banner_timer = max(0.0, wave_banner_timer - dt)
+
+            # Wave progression & Spawner
+            if wave_between_timer > 0:
+                wave_between_timer -= dt
+                if wave_between_timer <= 0:
+                    if pending_boss_wave:
+                        start_boss_fight(current_wave // 5)
                     else:
-                        start_transition("home")
+                        start_wave(current_wave + 1)
+            elif boss is None:
+                if wave_spawned_count < wave_total_enemies:
+                    spawn_timer += dt
+                    if spawn_timer >= get_spawn_interval():
+                        spawn_skeleton()
+                        spawn_timer = 0.0
+                elif len(skeletons) == 0:
+                    # Wave cleared! Drop a heart pickup & start brief rest before next wave (or boss)
+                    drop_x = max(120, min(WIDTH - 120, last_kill_x))
+                    pickups.append(Pickup(drop_x, "heart"))
+                    wave_between_timer = 2.6
+                    wave_banner_timer = 2.4
+                    wave_banner_title = f"WAVE {current_wave} CLEARED!"
+                    if current_wave % 5 == 0:
+                        pending_boss_wave = True
+                        wave_banner_sub = "Grab the Heart! Boss Approaching!"
+                    else:
+                        wave_banner_sub = "Grab the Heart for +25 HP!"
 
-            elif game_state == "paused":
-                if event.key in (pygame.K_ESCAPE, pygame.K_p):
-                    game_state = "playing"
-                elif event.key in (pygame.K_UP, pygame.K_w):
-                    pause_selected = (pause_selected - 1) % len(pause_items)
-                elif event.key in (pygame.K_DOWN, pygame.K_s):
-                    pause_selected = (pause_selected + 1) % len(pause_items)
-                elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
-                    activate_pause_item(pause_selected)
+            keys = pygame.key.get_pressed()
+            player.update(dt, keys, particles, afterimages)
 
-            elif game_state == "menu":
-                if event.key == pygame.K_ESCAPE:
-                    activate_menu_item(4)
-                elif event.key in (pygame.K_UP, pygame.K_w):
-                    menu_selected = (menu_selected - 1) % len(menu_items)
-                elif event.key in (pygame.K_DOWN, pygame.K_s):
-                    menu_selected = (menu_selected + 1) % len(menu_items)
-                elif event.key in (pygame.K_LEFT, pygame.K_a):
-                    adjust_menu_item(menu_selected, -1)
-                elif event.key in (pygame.K_RIGHT, pygame.K_d):
-                    adjust_menu_item(menu_selected, 1)
-                elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
-                    activate_menu_item(menu_selected)
+            # Boss combat & update
+            if boss is not None:
+                boss.update(dt, player)
+                if not boss.dying:
+                    # Boss hits player during active frames of swing
+                    if boss.attacking and not boss.hit_registered and 0.36 <= boss.attack_timer <= 0.72:
+                        if boss.attack_hitbox.colliderect(player.body_hitbox):
+                            player.health = max(0, player.health - boss.damage)
+                            player.hurt_flash_timer = 0.32
+                            boss.hit_registered = True
+                            play_sfx(hero_hit_sound, restart=True)
+                            shake_timer = 0.18
+                            shake_intensity = 6.5
+                            popups.append(FloatingText(player.x + 96, player.y + 20, f"-{boss.damage}", CRIMSON))
+                            if player.health == 0:
+                                gameover_selected = 0
+                                start_transition("game_over")
 
-            elif game_state == "game_over":
-                if event.key in (pygame.K_UP, pygame.K_w):
-                    gameover_selected = (gameover_selected - 1) % len(gameover_items)
-                elif event.key in (pygame.K_DOWN, pygame.K_s):
-                    gameover_selected = (gameover_selected + 1) % len(gameover_items)
-                elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
-                    running = activate_gameover_item(gameover_selected)
+                    # Player sword hits boss
+                    if player.attack_active and id(boss) not in player.hit_enemies:
+                        if player.attack_hitbox.colliderect(boss.body_hitbox):
+                            boss.take_damage(15, player, particles, popups)
+                            player.hit_enemies.add(id(boss))
+                            shake_timer = 0.12
+                            shake_intensity = 4.5
 
-    if not running:
-        break
+                    # Player dash hits boss
+                    if player.dashing and boss.dash_hit_cooldown <= 0:
+                        if player.body_hitbox.colliderect(boss.body_hitbox):
+                            boss.take_damage(20, player, particles, popups)
+                            boss.dash_hit_cooldown = 0.40
+                            shake_timer = 0.14
+                            shake_intensity = 5.5
 
-    # -----------------------------------------------------------------------
-    # Update & Render Current Screen
-    # -----------------------------------------------------------------------
-    active_rects = []
+                if not boss.alive:
+                    pickups.append(Pickup(max(120, min(WIDTH - 120, boss.foot_x)), "heart"))
+                    boss = None
+                    pending_boss_wave = False
+                    wave_between_timer = 2.6
+                    wave_banner_timer = 2.4
+                    wave_banner_title = "DRAGON LORD VANQUISHED!"
+                    wave_banner_sub = "Grab the Heart! Next Wave Soon..."
 
-    if game_state == "loading":
-        draw_loading_screen(dt)
+            for enemy in skeletons:
+                if not enemy.alive:
+                    continue
 
-    elif game_state == "home":
-        active_rects = draw_home_screen(dt)
+                enemy.update(dt, player)
+                if enemy.dying:
+                    continue
 
-    elif game_state == "characters":
-        active_rects = draw_characters_screen(dt)
-
-    elif game_state == "paused":
-        active_rects = draw_pause_screen(dt)
-
-    elif game_state == "menu":
-        active_rects = draw_menu_screen(dt)
-
-    elif game_state == "game_over":
-        active_rects = draw_game_over_screen(dt)
-
-    elif game_state == "playing":
-        if wave_banner_timer > 0:
-            wave_banner_timer = max(0.0, wave_banner_timer - dt)
-
-        # Wave progression & Spawner
-        if wave_between_timer > 0:
-            wave_between_timer -= dt
-            if wave_between_timer <= 0:
-                if pending_boss_wave:
-                    start_boss_fight(current_wave // 5)
-                else:
-                    start_wave(current_wave + 1)
-        elif boss is None:
-            if wave_spawned_count < wave_total_enemies:
-                spawn_timer += dt
-                if spawn_timer >= get_spawn_interval():
-                    spawn_skeleton()
-                    spawn_timer = 0.0
-            elif len(skeletons) == 0:
-                # Wave cleared! Drop a heart pickup & start brief rest before next wave (or boss)
-                drop_x = max(120, min(WIDTH - 120, last_kill_x))
-                pickups.append(Pickup(drop_x, "heart"))
-                wave_between_timer = 2.6
-                wave_banner_timer = 2.4
-                wave_banner_title = f"WAVE {current_wave} CLEARED!"
-                if current_wave % 5 == 0:
-                    pending_boss_wave = True
-                    wave_banner_sub = "Grab the Heart! Boss Approaching!"
-                else:
-                    wave_banner_sub = "Grab the Heart for +25 HP!"
-
-        keys = pygame.key.get_pressed()
-        player.update(dt, keys, particles, afterimages)
-
-        # Boss combat & update
-        if boss is not None:
-            boss.update(dt, player)
-            if not boss.dying:
-                # Boss hits player during active frames of swing
-                if boss.attacking and not boss.hit_registered and 0.36 <= boss.attack_timer <= 0.72:
-                    if boss.attack_hitbox.colliderect(player.body_hitbox):
-                        player.health = max(0, player.health - boss.damage)
-                        player.hurt_flash_timer = 0.32
-                        boss.hit_registered = True
+                # Enemy hits player
+                if enemy.attacking and not enemy.hit_registered:
+                    if enemy.attack_hitbox.colliderect(player.body_hitbox):
+                        skel_dmg = DIFFICULTIES[settings["difficulty_idx"]]["skeleton_dmg"]
+                        player.health = max(0, player.health - skel_dmg)
+                        player.hurt_flash_timer = 0.30
+                        enemy.hit_registered = True
                         play_sfx(hero_hit_sound, restart=True)
-                        shake_timer = 0.18
-                        shake_intensity = 6.5
-                        popups.append(FloatingText(player.x + 96, player.y + 20, f"-{boss.damage}", CRIMSON))
+                        shake_timer = 0.14
+                        shake_intensity = 5.0
+                        popups.append(FloatingText(player.x + 96, player.y + 20, f"-{skel_dmg}", CRIMSON))
                         if player.health == 0:
                             gameover_selected = 0
                             start_transition("game_over")
 
-                # Player sword hits boss
-                if player.attack_active and id(boss) not in player.hit_enemies:
-                    if player.attack_hitbox.colliderect(boss.body_hitbox):
-                        boss.take_damage(15, player, particles, popups)
-                        player.hit_enemies.add(id(boss))
+                # Player sword attack hits enemy (supports hitting multiple in swing)
+                if player.attack_active and id(enemy) not in player.hit_enemies:
+                    if player.attack_hitbox.colliderect(enemy.body_hitbox):
+                        enemy.start_death(player, particles, popups)
+                        player.hit_enemies.add(id(enemy))
+                        shake_timer = 0.10
+                        shake_intensity = 4.0
+                        wave_killed_count += 1
+                        last_kill_x = enemy.x + 96
+
+                # Player dash attack hits enemy
+                if player.dashing and player.dash_kills < 5 and not enemy.dying:
+                    if player.body_hitbox.colliderect(enemy.body_hitbox):
+                        enemy.start_death(player, particles, popups)
+                        player.dash_kills += 1
                         shake_timer = 0.12
-                        shake_intensity = 4.5
+                        shake_intensity = 5.0
+                        wave_killed_count += 1
+                        last_kill_x = enemy.x + 96
 
-                # Player dash hits boss
-                if player.dashing and boss.dash_hit_cooldown <= 0:
-                    if player.body_hitbox.colliderect(boss.body_hitbox):
-                        boss.take_damage(20, player, particles, popups)
-                        boss.dash_hit_cooldown = 0.40
-                        shake_timer = 0.14
-                        shake_intensity = 5.5
+            skeletons = [e for e in skeletons if e.alive]
 
-            if not boss.alive:
-                pickups.append(Pickup(max(120, min(WIDTH - 120, boss.foot_x)), "heart"))
-                boss = None
-                pending_boss_wave = False
-                wave_between_timer = 2.6
-                wave_banner_timer = 2.4
-                wave_banner_title = "DRAGON LORD VANQUISHED!"
-                wave_banner_sub = "Grab the Heart! Next Wave Soon..."
-
-        for enemy in skeletons:
-            if not enemy.alive:
-                continue
-
-            enemy.update(dt, player)
-            if enemy.dying:
-                continue
-
-            # Enemy hits player
-            if enemy.attacking and not enemy.hit_registered:
-                if enemy.attack_hitbox.colliderect(player.body_hitbox):
-                    skel_dmg = DIFFICULTIES[settings["difficulty_idx"]]["skeleton_dmg"]
-                    player.health = max(0, player.health - skel_dmg)
-                    player.hurt_flash_timer = 0.30
-                    enemy.hit_registered = True
-                    play_sfx(hero_hit_sound, restart=True)
-                    shake_timer = 0.14
-                    shake_intensity = 5.0
-                    popups.append(FloatingText(player.x + 96, player.y + 20, f"-{skel_dmg}", CRIMSON))
-                    if player.health == 0:
-                        gameover_selected = 0
-                        start_transition("game_over")
-
-            # Player sword attack hits enemy (supports hitting multiple in swing)
-            if player.attack_active and id(enemy) not in player.hit_enemies:
-                if player.attack_hitbox.colliderect(enemy.body_hitbox):
-                    enemy.start_death(player, particles, popups)
-                    player.hit_enemies.add(id(enemy))
-                    shake_timer = 0.10
-                    shake_intensity = 4.0
-                    wave_killed_count += 1
-                    last_kill_x = enemy.x + 96
-
-            # Player dash attack hits enemy
-            if player.dashing and player.dash_kills < 5 and not enemy.dying:
-                if player.body_hitbox.colliderect(enemy.body_hitbox):
-                    enemy.start_death(player, particles, popups)
-                    player.dash_kills += 1
-                    shake_timer = 0.12
-                    shake_intensity = 5.0
-                    wave_killed_count += 1
-                    last_kill_x = enemy.x + 96
-
-        skeletons = [e for e in skeletons if e.alive]
-
-        # Pickups update & collection
-        for item in pickups:
-            item.update(dt)
-            if item.alive and player.body_hitbox.colliderect(item.rect):
-                item.alive = False
-                if item.kind == "heart":
-                    healed = min(25, player.max_health - player.health)
-                    player.health = min(player.max_health, player.health + 25)
-                    popups.append(FloatingText(item.x, item.y - 20, f"+{healed if healed > 0 else 25} HP", EMERALD))
-                    for _ in range(12):
-                        particles.append(
-                            Particle(
-                                item.x,
-                                item.y,
-                                random.uniform(-120, 120),
-                                random.uniform(-140, -20),
-                                random.uniform(2.5, 4.5),
-                                random.choice([CRIMSON, (255, 160, 180)]),
-                                random.uniform(0.3, 0.55),
-                                gravity=260.0,
+            # Pickups update & collection
+            for item in pickups:
+                item.update(dt)
+                if item.alive and player.body_hitbox.colliderect(item.rect):
+                    item.alive = False
+                    if item.kind == "heart":
+                        healed = min(25, player.max_health - player.health)
+                        player.health = min(player.max_health, player.health + 25)
+                        popups.append(FloatingText(item.x, item.y - 20, f"+{healed if healed > 0 else 25} HP", EMERALD))
+                        for _ in range(12):
+                            particles.append(
+                                Particle(
+                                    item.x,
+                                    item.y,
+                                    random.uniform(-120, 120),
+                                    random.uniform(-140, -20),
+                                    random.uniform(2.5, 4.5),
+                                    random.choice([CRIMSON, (255, 160, 180)]),
+                                    random.uniform(0.3, 0.55),
+                                    gravity=260.0,
+                                )
                             )
-                        )
-        pickups = [item for item in pickups if item.alive]
+            pickups = [item for item in pickups if item.alive]
 
-        for p in particles:
-            p.update(dt)
-        particles = [p for p in particles if p.life > 0]
+            for p in particles:
+                p.update(dt)
+            particles = [p for p in particles if p.life > 0]
 
-        for pop in popups:
-            pop.update(dt)
-        popups = [pop for pop in popups if pop.life > 0]
+            for pop in popups:
+                pop.update(dt)
+            popups = [pop for pop in popups if pop.life > 0]
 
-        for img in afterimages:
-            img.update(dt)
-        afterimages = [img for img in afterimages if img.life > 0]
+            for img in afterimages:
+                img.update(dt)
+            afterimages = [img for img in afterimages if img.life > 0]
 
-        # Screen shake offset
-        ox = oy = 0.0
-        if shake_timer > 0:
-            shake_timer = max(0.0, shake_timer - dt)
-            ox = random.uniform(-shake_intensity, shake_intensity)
-            oy = random.uniform(-shake_intensity, shake_intensity)
+            # Screen shake offset
+            ox = oy = 0.0
+            if shake_timer > 0:
+                shake_timer = max(0.0, shake_timer - dt)
+                ox = random.uniform(-shake_intensity, shake_intensity)
+                oy = random.uniform(-shake_intensity, shake_intensity)
 
-        draw_arena(ox, oy)
+            draw_arena(ox, oy)
 
-    # Smooth Fade Transition Overlay
-    if fade_dir != 0:
-        fade_alpha += fade_dir * 720.0 * dt
-        if fade_dir == 1 and fade_alpha >= 255.0:
-            fade_alpha = 255.0
-            fade_dir = -1
-            if fade_callback:
-                cb = fade_callback
-                fade_callback = None
-                cb()
-        elif fade_dir == -1 and fade_alpha <= 0.0:
-            fade_alpha = 0.0
-            fade_dir = 0
+        # Smooth Fade Transition Overlay
+        if fade_dir != 0:
+            fade_alpha += fade_dir * 720.0 * dt
+            if fade_dir == 1 and fade_alpha >= 255.0:
+                fade_alpha = 255.0
+                fade_dir = -1
+                if fade_callback:
+                    cb = fade_callback
+                    fade_callback = None
+                    cb()
+            elif fade_dir == -1 and fade_alpha <= 0.0:
+                fade_alpha = 0.0
+                fade_dir = 0
 
-    if fade_alpha > 0:
-        fade_surf = pygame.Surface((WIDTH, HEIGHT))
-        fade_surf.fill(BLACK)
-        fade_surf.set_alpha(int(fade_alpha))
-        screen.blit(fade_surf, (0, 0))
+        if fade_alpha > 0:
+            fade_surf = pygame.Surface((WIDTH, HEIGHT))
+            fade_surf.fill(BLACK)
+            fade_surf.set_alpha(int(fade_alpha))
+            screen.blit(fade_surf, (0, 0))
 
-    pygame.display.update()
+        pygame.display.update()
+        await asyncio.sleep(0)
 
-pygame.quit()
+    pygame.quit()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
