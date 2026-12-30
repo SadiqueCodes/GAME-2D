@@ -4,7 +4,10 @@ import json
 import math
 import random
 import asyncio
+from collections import defaultdict
 import pygame
+import mp_net
+import mp_game
 try:
     import platform as _platform
     IS_WEB = sys.platform == "emscripten"
@@ -19,16 +22,22 @@ except Exception:
 # Initialization & Paths
 # ---------------------------------------------------------------------------
 pygame.init()
+# Native 48 kHz matches browser Web Audio hardware; all bundled .wav files are
+# 48 kHz PCM decoded straight from the original sources (no lossy re-encoding,
+# no runtime resampling, no Vorbis grain, seamless loop fades).
 try:
-    if IS_WEB:
-        # Larger buffer + explicit 44100 Hz avoids audio dropouts / resampling
-        # glitches in pygbag's Web Audio backend on mobile browsers.
-        pygame.mixer.init(frequency=44100, size=-16, channels=2, buffer=4096)
-    else:
-        pygame.mixer.init()
-    AUDIO_AVAILABLE = True
+    pygame.mixer.init(frequency=48000, size=-16, channels=2, buffer=2048)
 except pygame.error:
-    AUDIO_AVAILABLE = False
+    try:
+        pygame.mixer.init()
+    except pygame.error:
+        pass
+AUDIO_AVAILABLE = pygame.mixer.get_init() is not None
+if AUDIO_AVAILABLE:
+    try:
+        pygame.mixer.set_num_channels(16)
+    except pygame.error:
+        pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -37,6 +46,13 @@ def asset_path(*parts):
     return os.path.join(BASE_DIR, *parts)
 
 
+MP_BUILD = "mp12"
+MP_DEBUG = False
+if IS_WEB:
+    try:
+        MP_DEBUG = "mpdebug=1" in str(_platform.window.location.search)
+    except Exception:
+        MP_DEBUG = False
 WIDTH = 1000
 HEIGHT = 600
 GROUND_Y = 340
@@ -273,37 +289,73 @@ slash_sound = None
 boss_growl_sound = None
 hero_hit_sound = None
 boss_hit_sound = None
+_sfx_last_played = {}
+_audio_watchdog_timer = 0.0
 
-if AUDIO_AVAILABLE:
-    try:
-        pygame.mixer.music.load(asset_path("background", "background_music.mp3"))
-        pygame.mixer.music.set_volume(0.6)
-        pygame.mixer.music.play(-1)
-    except pygame.error:
-        AUDIO_AVAILABLE = False
 
-if AUDIO_AVAILABLE:
-    def _load_sfx(filename):
+def _load_sfx(filename_stem):
+    # Uncompressed 48 kHz WAV avoids lossy re-encoding grain in the browser's
+    # Web Audio decoder; .ogg/.mp3 remain only as fallbacks.
+    for ext in ("wav", "ogg", "mp3"):
         try:
-            s = pygame.mixer.Sound(asset_path("background", filename))
+            s = pygame.mixer.Sound(asset_path("background", f"{filename_stem}.{ext}"))
             s.set_volume(0.6)
             return s
-        except pygame.error:
-            return None
-
-    slash_sound = _load_sfx("dragon-studio-violent-sword-slice-2-393841.mp3")
-    boss_growl_sound = _load_sfx("dragon-studio-monster-growl-390285.mp3")
-    hero_hit_sound = _load_sfx("universfield-dramatic-death-collapse-352720.mp3")
-    boss_hit_sound = _load_sfx("phatphrogstudio-monster-demon-voice-death-defeat-scream-582531.mp3")
+        except Exception:
+            continue
+    return None
 
 
-def play_sfx(sound, restart=False):
-    if not AUDIO_AVAILABLE or sound is None or settings["muted"]:
+if AUDIO_AVAILABLE:
+    _music_loaded = False
+    for _ext in ("wav", "ogg", "mp3"):
+        try:
+            pygame.mixer.music.load(asset_path("background", f"background_music.{_ext}"))
+            pygame.mixer.music.set_volume(0.6)
+            pygame.mixer.music.play(-1)
+            _music_loaded = True
+            break
+        except Exception:
+            continue
+
+    slash_sound = _load_sfx("dragon-studio-violent-sword-slice-2-393841")
+    boss_growl_sound = _load_sfx("dragon-studio-monster-growl-390285")
+    hero_hit_sound = _load_sfx("universfield-dramatic-death-collapse-352720")
+    boss_hit_sound = _load_sfx("phatphrogstudio-monster-demon-voice-death-defeat-scream-582531")
+
+
+def play_sfx(sound, restart=False, min_gap=0.05):
+    if not AUDIO_AVAILABLE or sound is None or settings["muted"] or settings["volume"] <= 0.0:
         return
+    now = pygame.time.get_ticks() * 0.001
+    key = id(sound)
+    if restart and now - _sfx_last_played.get(key, -10.0) < min_gap:
+        return
+    _sfx_last_played[key] = now
     sound.set_volume(settings["volume"])
-    if restart:
-        sound.stop()
-    sound.play()
+    try:
+        if restart:
+            sound.stop()
+        sound.play()
+    except pygame.error:
+        pass
+
+
+def ensure_audio_running(dt):
+    """Restart music if browser audio unlocked after boot or mixer stopped."""
+    global _audio_watchdog_timer
+    if not AUDIO_AVAILABLE:
+        return
+    _audio_watchdog_timer += dt
+    if _audio_watchdog_timer < 0.5:
+        return
+    _audio_watchdog_timer = 0.0
+    apply_audio_settings()
+    try:
+        if not pygame.mixer.music.get_busy():
+            pygame.mixer.music.play(-1)
+    except pygame.error:
+        pass
 
 # ---------------------------------------------------------------------------
 # Visual Effects: Particles, Floating Popups, Afterimages, Screen Shake
@@ -540,10 +592,25 @@ class Fighter:
         self.score = 0
         self.high_score = 0
 
+        # Co-op additions (solo uses defaults, so solo behavior is identical)
+        self.sprite_offset = (0, 0)
+        self.hero_frames = {
+            "idle": idle_frames,
+            "walk": walk_frames,
+            "attack": attack_frames,
+            "dash": dash_frames,
+        }
+        self.anim_tag = "idle"
+        self.char_idx = selected_character_idx
+        self.dead = False
+        self.fade_alpha = 255.0
+
     def reset(self):
         self.health = self.max_health
         self.display_health = float(self.max_health)
         self.score = 0
+        self.dead = False
+        self.fade_alpha = 255.0
         self.x = 100.0
         self.y = float(GROUND_Y)
         self.vx = 0.0
@@ -563,7 +630,9 @@ class Fighter:
         self.hurt_flash_timer = 0.0
         self.frame_index = 0
         self.anim_timer = 0.0
-        self.animation_list = idle_frames
+        self.animation_list = self.hero_frames["idle"]
+        self.anim_tag = "idle"
+        self.change_animation(self.hero_frames["idle"], cooldown=0.14)
         self.update_hitbox()
 
     def queue_jump(self):
@@ -575,8 +644,9 @@ class Fighter:
             self.attack_timer = 0.0
             self.attack_active = True
             self.hit_enemies.clear()
-            atk_cd = max(0.025, self.attack_duration / max(1, len(attack_frames)))
-            self.change_animation(attack_frames, cooldown=atk_cd)
+            atk_frames = self.hero_frames["attack"]
+            atk_cd = max(0.025, self.attack_duration / max(1, len(atk_frames)))
+            self.change_animation(atk_frames, cooldown=atk_cd)
             play_sfx(slash_sound, restart=True)
 
     def start_dash(self):
@@ -586,7 +656,7 @@ class Fighter:
             self.dash_timer = 0.0
             self.dash_cooldown_timer = 0.0
             self.afterimage_timer = 0.0
-            self.change_animation(dash_frames, cooldown=0.035)
+            self.change_animation(self.hero_frames["dash"], cooldown=0.035)
 
     def change_animation(self, animation, cooldown=0.12):
         if self.animation_list is not animation:
@@ -594,6 +664,10 @@ class Fighter:
             self.frame_index = 0
             self.anim_timer = 0.0
         self.animation_cooldown = cooldown
+        for tag, frames in self.hero_frames.items():
+            if animation is frames:
+                self.anim_tag = tag
+                break
 
     def update(self, dt, keys, particles, afterimages, touch_dir=0):
         # Smooth health bar interpolation
@@ -648,13 +722,13 @@ class Fighter:
                 img = self.animation_list[self.frame_index]
                 if self.direction == -1:
                     img = pygame.transform.flip(img, True, False)
-                sx, sy = player_sprite_offset
+                sx, sy = self.sprite_offset
                 afterimages.append(Afterimage(img, self.x + sx, self.y + sy))
 
             if self.dash_timer >= self.dash_duration:
                 self.dashing = False
                 self.vx = self.direction * 110.0
-                self.change_animation(idle_frames, cooldown=0.13)
+                self.change_animation(self.hero_frames["idle"], cooldown=0.13)
         else:
             # Horizontal movement (Arrow keys OR A/D OR mobile hold left/right)
             move_left = keys[pygame.K_LEFT] or keys[pygame.K_a] or touch_dir < 0
@@ -667,7 +741,7 @@ class Fighter:
                 if abs(self.vx) > self.max_speed:
                     self.vx = math.copysign(self.max_speed, self.vx)
                 if self.on_ground and not self.attacking:
-                    self.change_animation(walk_frames, cooldown=0.10)
+                    self.change_animation(self.hero_frames["walk"], cooldown=0.10)
                 if self.on_ground and random.random() < 0.18:
                     particles.append(
                         Particle(
@@ -688,7 +762,7 @@ class Fighter:
                 else:
                     self.vx -= math.copysign(decel, self.vx)
                 if self.on_ground and not self.attacking:
-                    self.change_animation(idle_frames, cooldown=0.14)
+                    self.change_animation(self.hero_frames["idle"], cooldown=0.14)
 
             self.x += self.vx * dt
 
@@ -734,7 +808,7 @@ class Fighter:
             if self.attack_timer >= self.attack_duration:
                 self.attacking = False
                 self.attack_active = False
-                self.change_animation(idle_frames, cooldown=0.14)
+                self.change_animation(self.hero_frames["idle"], cooldown=0.14)
 
         # Animation frame advance
         self.anim_timer += dt
@@ -763,6 +837,8 @@ class Fighter:
         self.attack_hitbox.top = iy + 65
 
     def draw(self, surf, ox=0, oy=0):
+        if self.dead and self.fade_alpha <= 0:
+            return
         image = self.animation_list[self.frame_index]
         if self.direction == -1:
             image = pygame.transform.flip(image, True, False)
@@ -770,8 +846,28 @@ class Fighter:
             tinted = image.copy()
             tinted.fill((255, 90, 90, 255), special_flags=pygame.BLEND_RGBA_MULT)
             image = tinted
-        sx, sy = player_sprite_offset
+        if self.dead and self.fade_alpha < 255:
+            image = image.copy()
+            image.set_alpha(int(self.fade_alpha))
+        sx, sy = self.sprite_offset
         surf.blit(image, (int(self.x + sx + ox), int(self.y + sy + oy)))
+
+
+def _nearest_fighter(targets, x):
+    """Accept one Fighter or a list of Fighters; return the one closest to x."""
+    if isinstance(targets, (list, tuple)):
+        alive = [f for f in targets if not f.dead and f.health > 0]
+        if alive:
+            return min(alive, key=lambda f: abs((f.x + 96) - x))
+        return targets[0]
+    return targets
+
+
+def record_high_score(value):
+    """Only the host writes shared high score during co-op."""
+    if mp_active and mp_net.net.role == "guest":
+        return
+    save_high_score(value)
 
 
 class Skeleton:
@@ -815,7 +911,7 @@ class Skeleton:
             player_obj.score += 5
             if player_obj.score > player_obj.high_score:
                 player_obj.high_score = player_obj.score
-                save_high_score(player_obj.high_score)
+                record_high_score(player_obj.high_score)
             popups.append(FloatingText(self.x + 96, self.y + 30, "+5", GOLD_BRIGHT))
             for _ in range(10):
                 particles.append(
@@ -865,7 +961,8 @@ class Skeleton:
                     self.attacking = False
                     self.change_animation(idle_skeleton, cooldown=0.11)
             else:
-                distance = player_obj.x - self.x
+                target = _nearest_fighter(player_obj, self.x + 96)
+                distance = target.x - self.x
                 self.direction = -1 if distance < 0 else 1
                 if abs(distance) > 115:
                     self.x += self.speed * self.direction * dt
@@ -984,7 +1081,7 @@ class DragonLord:
             player_obj.score += bonus
             if player_obj.score > player_obj.high_score:
                 player_obj.high_score = player_obj.score
-                save_high_score(player_obj.high_score)
+                record_high_score(player_obj.high_score)
             popups.append(FloatingText(self.foot_x, self.foot_y - 195, f"+{bonus}", GOLD_BRIGHT))
         else:
             play_sfx(boss_hit_sound, restart=True)
@@ -1027,7 +1124,8 @@ class DragonLord:
                     self.attacking = False
                     self.change_animation(dragon_idle_frames, cooldown=0.13)
             else:
-                player_cx = player_obj.x + 96
+                target = _nearest_fighter(player_obj, self.foot_x)
+                player_cx = target.x + 96
                 dist = player_cx - self.foot_x
                 self.direction = -1 if dist < 0 else 1
                 if abs(dist) > 105:
@@ -1134,8 +1232,279 @@ def apply_audio_settings():
             sfx.set_volume(vol)
 
 
+apply_audio_settings()
+
 player = Fighter(100, GROUND_Y)
 player.high_score = load_high_score()
+
+# ---------------------------------------------------------------------------
+# 2-Player Co-op State (host-authoritative; guest renders snapshots)
+# ---------------------------------------------------------------------------
+coop_player = Fighter(WIDTH - 292, GROUND_Y)
+coop_player.direction = -1
+coop_player.high_score = player.high_score
+mp_active = False            # connected in a 2-player room
+coop_gameover = False        # shared team game-over screen
+active_player = player       # fighter controlled by this device
+guest_input = {"dir": 0, "atk": 0, "jump": 0, "dash": 0}
+guest_prev = {"atk": 0, "jump": 0, "dash": 0}
+mp_state_timer = 0.0
+mp_input_timer = 0.0
+mp_hello_timer = 0.0
+mp_fx = []
+mp_sfx = []
+mp_remote_skeletons = []
+mp_remote_boss = None
+mp_remote_pickups = []
+mp_boss_view = None
+mp_team_score = 0
+mp_team_high = player.high_score
+mp_high_at_start = player.high_score
+mp_new_record = False
+mp_pending_input = {"atk": False, "jump": False, "dash": False}
+EMPTY_KEYS = defaultdict(bool)
+
+# Partner disconnect / unresponsive detection -> 5s countdown -> Team Game Over
+MP_SILENCE_LIMIT = 3.0       # seconds with zero packets before "not responding"
+MP_PARTNER_TIMER_SEC = 5.0   # visible countdown seconds before game over
+mp_partner_silence = 0.0
+mp_ping_timer = 0.0
+mp_disconnect_active = False
+mp_disconnect_timer = 0.0
+mp_disconnect_reason = ""
+mp_disconnect_cancelable = False
+mp_debug_mute = False
+mp_game.init(sys.modules[__name__])
+
+
+def set_fighter_character(fighter, idx):
+    """Apply a character pack to any Fighter (P1 or P2)."""
+    idx = idx % len(CHARACTER_PACKS)
+    pack = get_character_pack(idx)
+    fighter.char_idx = idx
+    fighter.hero_frames = {
+        "idle": pack["idle"],
+        "walk": pack["walk"],
+        "attack": pack["attack"],
+        "dash": pack["dash"],
+    }
+    fighter.sprite_offset = pack["offset"]
+    fighter.animation_list = pack["idle"]
+    fighter.anim_tag = "idle"
+    fighter.frame_index = 0
+    fighter.anim_timer = 0.0
+
+
+def local_fighter():
+    return active_player if mp_active else player
+
+
+def mp_emit_fx(kind, x, y, color=None, extra=None):
+    if not mp_active or mp_net.net.role != "host":
+        return
+    if kind == "txt":
+        mp_fx.append(["txt", round(x, 1), round(y, 1), tuple(color), extra])
+    else:
+        mp_fx.append(["burst", round(x, 1), round(y, 1), tuple(color), extra])
+
+
+def mp_emit_sfx(name):
+    if not mp_active or mp_net.net.role != "host":
+        return
+    if name not in mp_sfx:
+        mp_sfx.append(name)
+
+
+def local_attack(direction=None):
+    f = local_fighter()
+    if direction is not None:
+        f.direction = direction
+    if mp_active and mp_net.net.role == "guest":
+        mp_pending_input["atk"] = True
+        # Guest hears their own slash instantly; host plays it when processing input
+        play_sfx(slash_sound, restart=True)
+    else:
+        f.start_attack()
+        # Host's slash sound plays locally via start_attack; send it to the guest
+        if mp_active:
+            mp_emit_sfx("slash")
+
+
+def local_jump():
+    f = local_fighter()
+    if mp_active and mp_net.net.role == "guest":
+        mp_pending_input["jump"] = True
+    else:
+        f.queue_jump()
+
+
+def local_dash(direction=None):
+    f = local_fighter()
+    if direction is not None:
+        f.direction = direction
+    if mp_active and mp_net.net.role == "guest":
+        mp_pending_input["dash"] = True
+    else:
+        f.start_dash()
+
+
+def damage_fighter(f, amount):
+    global shake_timer, shake_intensity
+    f.health = max(0, f.health - amount)
+    f.hurt_flash_timer = 0.32
+    play_sfx(hero_hit_sound, restart=True)
+    mp_emit_sfx("hurt")
+    mp_emit_fx("txt", f.x + 96, f.y + 20, CRIMSON, f"-{amount}")
+    mp_emit_fx("burst", f.x + 96, f.y + 70, CRIMSON, 8)
+    shake_timer = 0.18
+    shake_intensity = 6.5
+
+
+def mp_reset_disconnect_state():
+    global mp_disconnect_active, mp_disconnect_timer, mp_disconnect_reason, mp_disconnect_cancelable
+    global mp_partner_silence, mp_ping_timer
+    mp_disconnect_active = False
+    mp_disconnect_timer = 0.0
+    mp_disconnect_reason = ""
+    mp_disconnect_cancelable = False
+    mp_partner_silence = 0.0
+    mp_ping_timer = 0.0
+
+
+def mp_begin_disconnect_countdown(reason, cancelable=False):
+    global mp_disconnect_active, mp_disconnect_timer, mp_disconnect_reason, mp_disconnect_cancelable
+    if not mp_active or game_state in ("game_over", "mp_lobby", "home") or coop_gameover:
+        return
+    if mp_disconnect_active:
+        return
+    mp_disconnect_active = True
+    mp_disconnect_timer = 0.0
+    mp_disconnect_reason = reason
+    mp_disconnect_cancelable = bool(cancelable)
+    mp_game.set_notice(reason, 5.0)
+
+
+def mp_finish_disconnect_gameover(reason="Partner disconnected", notify=True):
+    global coop_gameover, gameover_selected
+    mp_debug_trace("finish_dc", reason)
+    mp_reset_disconnect_state()
+    net = mp_net.net
+    if notify and net.status == "connected":
+        net.send({"t": "end_inactive_match", "reason": reason})
+    # Partner is gone/unresponsive: drop the dead connection so rematch cannot fire
+    net.leave()
+    coop_gameover = True
+    gameover_selected = 0
+    mp_game.mp_mode = "in_game"
+    start_transition("game_over", force=True)
+
+
+def mp_update_disconnect_timer(dt):
+    global mp_partner_silence, mp_disconnect_timer
+    if not mp_active:
+        return
+    mp_partner_silence += dt
+    if game_state in ("game_over", "mp_lobby", "home") or coop_gameover:
+        return
+    net = mp_net.net
+    if mp_disconnect_active:
+        if mp_disconnect_cancelable and net.status == "connected" and mp_partner_silence < 0.2:
+            mp_reset_disconnect_state()
+            mp_game.set_notice("Partner reconnected!", 2.5)
+            return
+        mp_disconnect_timer += dt
+        if mp_disconnect_timer >= MP_PARTNER_TIMER_SEC:
+            mp_finish_disconnect_gameover(mp_disconnect_reason or "Partner disconnected")
+    else:
+        net_dead = net.status in ("disconnected", "error")
+        if net_dead or mp_partner_silence >= MP_SILENCE_LIMIT:
+            mp_begin_disconnect_countdown(
+                "Partner disconnected" if net_dead else "Partner not responding",
+                cancelable=(not net_dead),
+            )
+
+
+def mp_debug_trace(tag, detail=""):
+    if not MP_DEBUG:
+        return
+    try:
+        log = getattr(_platform.window, "__lk_trace", None)
+        if log is None:
+            log = []
+            _platform.window.__lk_trace = log
+        log.append(f"{pygame.time.get_ticks()} {tag} {detail} gs={game_state} coop={int(coop_gameover)} mp={int(mp_active)} st={mp_net.net.status} role={mp_net.net.role} sel={gameover_selected}")
+        if len(log) > 60:
+            del log[:-60]
+    except Exception:
+        pass
+
+
+def mp_debug_tick():
+    if not MP_DEBUG:
+        return
+    global mp_debug_mute, skeletons, boss, wave_between_timer, pending_boss_wave
+    global wave_spawned_count, wave_total_enemies
+    try:
+        lf = local_fighter()
+        _platform.window.__lk_state = (
+            f"p1x={player.x:.0f},p2x={coop_player.x:.0f},sh={shake_timer:.3f},"
+            f"hp1={player.health},hp2={coop_player.health},"
+            f"cd1={player.dash_cooldown_timer:.2f},cd2={coop_player.dash_cooldown_timer:.2f},"
+            f"lfc={lf.dash_cooldown_timer:.2f},gs={game_state},coop={int(coop_gameover)},"
+            f"mp={int(mp_active)},dc={int(mp_disconnect_active)}:{mp_disconnect_timer:.2f}"
+        )
+        cmd_str = str(getattr(_platform.window, "__lk_cmd", "") or "")
+        if not cmd_str:
+            return
+        _platform.window.__lk_cmd = ""
+        if cmd_str == "spawn_target":
+            f = local_fighter()
+            f.direction = 1
+            e = Skeleton(max(40, min(WIDTH - 300, f.x + 95)), GROUND_Y, speed_mult=0.0)
+            e.update_hitbox()
+            skeletons.append(e)
+        elif cmd_str == "attack":
+            local_attack(local_fighter().direction)
+        elif cmd_str == "dash":
+            local_dash(local_fighter().direction)
+        elif cmd_str == "mute_on":
+            mp_debug_mute = True
+        elif cmd_str == "mute_off":
+            mp_debug_mute = False
+        elif cmd_str == "p2_target_left":
+            coop_player.direction = -1
+            if mp_net.net.role != "guest":
+                skeletons.clear()
+                e = Skeleton(max(40.0, coop_player.x - 115.0), GROUND_Y, speed_mult=0.0)
+                e.update_hitbox()
+                skeletons.append(e)
+        elif cmd_str == "clear_enemies":
+            skeletons.clear()
+            boss = None
+            pending_boss_wave = False
+            wave_between_timer = 60.0
+            wave_spawned_count = wave_total_enemies
+    except Exception:
+        pass
+
+
+def mp_leave_to_home(notice=""):
+    mp_debug_trace("leave_to_home", notice)
+    global mp_active, coop_gameover, active_player, mp_boss_view
+    if mp_net.net.status == "connected":
+        mp_net.net.send({"t": "leave"})
+    mp_net.net.leave()
+    mp_active = False
+    coop_gameover = False
+    active_player = player
+    mp_boss_view = None
+    mp_reset_disconnect_state()
+    mp_game.mp_mode = "menu"
+    mp_game.mp_selected = 0
+    if notice:
+        mp_game.set_notice(notice, 4.0)
+    start_transition("home", force=True)
+
 
 skeletons = []
 boss = None
@@ -1185,13 +1554,14 @@ fade_dir = -1  # -1 = fading in (revealing screen), 1 = fading out
 fade_callback = None
 
 
-def start_transition(next_state=None, use_loading=False, loading_time=1.15):
+def start_transition(next_state=None, use_loading=False, loading_time=1.15, force=False):
     global fade_dir, fade_callback
-    if fade_dir == 1:
+    if fade_dir == 1 and not force:
         return
 
     def _switch():
         global game_state, loading_progress, loading_duration, loading_target_state, loading_knight_x
+        mp_debug_trace("switch", f"next={next_state},use_loading={use_loading}")
         if use_loading:
             loading_progress = 0.0
             loading_duration = loading_time
@@ -1268,11 +1638,31 @@ def start_boss_fight(tier):
     wave_banner_title = "DRAGON LORD"
     wave_banner_sub = f"Boss Tier {tier}  -  Defeat the Lord of Embers!"
     play_sfx(boss_growl_sound, restart=True)
+    mp_emit_sfx("growl")
 
 
-def begin_new_match(with_loading=True):
+def begin_new_match(with_loading=True, force_transition=False):
+    mp_debug_trace("begin_new_match", f"loading={with_loading}")
     global shake_timer, last_kill_x, boss, pending_boss_wave
+    global coop_gameover, mp_fx, mp_sfx, mp_team_score, mp_new_record
+    global mp_boss_view, shake_intensity
     player.reset()
+    coop_player.reset()
+    if mp_active:
+        # Player 1 in left corner facing inward, Player 2 in right corner facing inward
+        player.x = 70.0
+        player.direction = 1
+        coop_player.x = float(WIDTH - 192 - 70)
+        coop_player.direction = -1
+        player.update_hitbox()
+        coop_player.update_hitbox()
+    coop_gameover = False
+    mp_fx.clear()
+    mp_sfx.clear()
+    mp_team_score = 0
+    mp_new_record = False
+    mp_boss_view = None
+    shake_intensity = 0.0
     skeletons.clear()
     boss = None
     pending_boss_wave = False
@@ -1284,9 +1674,9 @@ def begin_new_match(with_loading=True):
     shake_timer = 0.0
     start_wave(1)
     if with_loading:
-        start_transition("playing", use_loading=True, loading_time=1.65)
+        start_transition("playing", use_loading=True, loading_time=1.65, force=force_transition)
     else:
-        start_transition("playing", use_loading=False)
+        start_transition("playing", use_loading=False, force=force_transition)
 
 
 def select_character(idx):
@@ -1298,15 +1688,13 @@ def select_character(idx):
     attack_frames = pack["attack"]
     dash_frames = pack["dash"]
     player_sprite_offset = pack["offset"]
-    player.animation_list = idle_frames
-    player.frame_index = 0
-    player.anim_timer = 0.0
+    set_fighter_character(player, selected_character_idx)
 
 
 # Menu selection indices & smooth hover values
-home_items = ["PLAY", "CHARACTERS", "MENU", "QUIT"]
+home_items = ["PLAY", "MULTIPLAYER", "CHARACTERS", "MENU", "QUIT"]
 home_selected = 0
-home_hover = [1.0, 0.0, 0.0, 0.0]
+home_hover = [1.0, 0.0, 0.0, 0.0, 0.0]
 
 char_cursor = 0
 char_return_action = "home"
@@ -1322,7 +1710,7 @@ menu_hover = [1.0, 0.0, 0.0, 0.0, 0.0]
 
 gameover_items = ["RESTART", "HOME SCREEN", "QUIT"]
 gameover_selected = 0
-gameover_hover = [1.0, 0.0, 0.0]
+gameover_hover = [1.0, 0.0, 0.0, 0.0]
 
 # Cached HUD / Pause rects for mouse clicks
 hud_pause_rect = pygame.Rect(WIDTH - 135, 16, 44, 34)
@@ -1342,58 +1730,97 @@ def get_button_rects(count, start_y, width=280, height=52, gap=16):
 # HUD & Screen Renderers
 # ---------------------------------------------------------------------------
 def draw_hud():
-    # Health bar
+    # Health bar(s): single for solo, two stacked labelled bars for 2-player co-op
     bar_x, bar_y = 26, 20
     bar_w, bar_h = 220, 22
-    health_w = int((max(0.0, player.display_health) / player.max_health) * (bar_w - 4))
+    if mp_active:
+        # Compact left-side bars so HP counts never overlap the scoreboard (x >= 385)
+        mp_bar_w, mp_bar_h = 210, 16
+        lf = local_fighter()
+        for i, (f, tag, accent) in enumerate((
+            (player, "P1", GOLD),
+            (coop_player, "P2", SKY_BLUE),
+        )):
+            label = tag + (" (YOU)" if f is lf else "")
+            by = 12 + i * 46
+            name_txt = hud_small_font.render(label, True, accent)
+            hp_str = "DOWN" if f.dead else f"{f.health}/{f.max_health}"
+            health_txt = hud_small_font.render(hp_str, True, CRIMSON if f.dead else WHITE)
+            screen.blit(name_txt, (bar_x, by))
+            screen.blit(health_txt, (bar_x + mp_bar_w - health_txt.get_width(), by))
+            yy = by + 20
+            health_w = int((max(0.0, f.display_health) / f.max_health) * (mp_bar_w - 4))
+            pygame.draw.rect(screen, (15, 16, 24), (bar_x - 2, yy - 2, mp_bar_w + 4, mp_bar_h + 4), border_radius=5)
+            bar_color = CRIMSON if f.health <= 35 else accent
+            if health_w > 0:
+                pygame.draw.rect(screen, bar_color, (bar_x + 2, yy + 2, health_w, mp_bar_h - 4), border_radius=4)
+            pygame.draw.rect(screen, WHITE, (bar_x, yy, mp_bar_w, mp_bar_h), 2, border_radius=5)
+        # Each player only sees their own live dash bar on their own screen
+        me = local_fighter()
+        cd_y = 12 + 2 * 46 + 2
+        cd_ratio = max(0.0, min(1.0, me.dash_cooldown_timer / me.dash_cooldown))
+        pygame.draw.rect(screen, (20, 24, 34), (bar_x, cd_y, mp_bar_w, 7), border_radius=3)
+        cd_col = SKY_BLUE if cd_ratio >= 1.0 else (80, 125, 175)
+        if cd_ratio > 0:
+            pygame.draw.rect(screen, cd_col, (bar_x, cd_y, int(mp_bar_w * cd_ratio), 7), border_radius=3)
+        dash_label = hud_small_font.render("YOUR DASH: READY" if cd_ratio >= 1.0 else "YOUR DASH: CHARGING", True, WHITE)
+        screen.blit(dash_label, (bar_x, cd_y + 10))
+    else:
+        health_w = int((max(0.0, player.display_health) / player.max_health) * (bar_w - 4))
 
-    pygame.draw.rect(screen, (15, 16, 24), (bar_x - 2, bar_y - 2, bar_w + 4, bar_h + 4), border_radius=6)
-    bar_color = EMERALD if player.health > 35 else CRIMSON
-    if health_w > 0:
-        pygame.draw.rect(screen, bar_color, (bar_x + 2, bar_y + 2, health_w, bar_h - 4), border_radius=4)
-    pygame.draw.rect(screen, WHITE, (bar_x, bar_y, bar_w, bar_h), 2, border_radius=5)
+        pygame.draw.rect(screen, (15, 16, 24), (bar_x - 2, bar_y - 2, bar_w + 4, bar_h + 4), border_radius=6)
+        bar_color = EMERALD if player.health > 35 else CRIMSON
+        if health_w > 0:
+            pygame.draw.rect(screen, bar_color, (bar_x + 2, bar_y + 2, health_w, bar_h - 4), border_radius=4)
+        pygame.draw.rect(screen, WHITE, (bar_x, bar_y, bar_w, bar_h), 2, border_radius=5)
 
-    health_txt = health_font.render(f"{player.health}/{player.max_health}", True, WHITE)
-    health_shadow = health_font.render(f"{player.health}/{player.max_health}", True, BLACK)
-    screen.blit(health_shadow, (bar_x + bar_w + 14, bar_y - 3))
-    screen.blit(health_txt, (bar_x + bar_w + 12, bar_y - 5))
+        health_txt = health_font.render(f"{player.health}/{player.max_health}", True, WHITE)
+        health_shadow = health_font.render(f"{player.health}/{player.max_health}", True, BLACK)
+        screen.blit(health_shadow, (bar_x + bar_w + 14, bar_y - 3))
+        screen.blit(health_txt, (bar_x + bar_w + 12, bar_y - 5))
 
-    # Dash cooldown bar
-    cd_y = bar_y + bar_h + 7
-    cd_ratio = min(1.0, player.dash_cooldown_timer / player.dash_cooldown)
-    pygame.draw.rect(screen, (20, 24, 34), (bar_x, cd_y, bar_w, 7), border_radius=3)
-    cd_col = SKY_BLUE if cd_ratio >= 1.0 else (80, 125, 175)
-    if cd_ratio > 0:
-        pygame.draw.rect(screen, cd_col, (bar_x, cd_y, int(bar_w * cd_ratio), 7), border_radius=3)
-    dash_label = hud_small_font.render("DASH READY (Q/Shift)" if cd_ratio >= 1.0 else "DASH CHARGING", True, WHITE)
-    screen.blit(dash_label, (bar_x, cd_y + 10))
+        # Dash cooldown bar
+        cd_y = bar_y + bar_h + 7
+        cd_ratio = min(1.0, player.dash_cooldown_timer / player.dash_cooldown)
+        pygame.draw.rect(screen, (20, 24, 34), (bar_x, cd_y, bar_w, 7), border_radius=3)
+        cd_col = SKY_BLUE if cd_ratio >= 1.0 else (80, 125, 175)
+        if cd_ratio > 0:
+            pygame.draw.rect(screen, cd_col, (bar_x, cd_y, int(bar_w * cd_ratio), 7), border_radius=3)
+        dash_label = hud_small_font.render("DASH READY (Q/Shift)" if cd_ratio >= 1.0 else "DASH CHARGING", True, WHITE)
+        screen.blit(dash_label, (bar_x, cd_y + 10))
 
     # Scoreboard + Wave indicator
     sb_rect = pygame.Rect(WIDTH // 2 - 115, 14, 230, 88)
     draw_rounded_panel(screen, sb_rect, (12, 14, 22, 200), WHITE, radius=10, border_w=2)
-    s_txt = score_font.render(str(player.score), True, WHITE)
+    shown_score = str(mp_team_score) if mp_active else str(player.score)
+    shown_high = str(mp_team_high) if mp_active else str(player.high_score)
+    s_txt = score_font.render(shown_score, True, WHITE)
     screen.blit(s_txt, s_txt.get_rect(center=(WIDTH // 2, 38)))
-    h_txt = high_font.render(f"HIGH SCORE: {player.high_score}", True, GOLD)
+    h_txt = high_font.render(f"HIGH SCORE: {shown_high}", True, GOLD)
     screen.blit(h_txt, h_txt.get_rect(center=(WIDTH // 2, 63)))
 
-    if boss is not None:
-        w_txt = hud_small_font.render(f"BOSS FIGHT  |  TIER {boss.tier}", True, CRIMSON)
+    shown_boss = (mp_boss_view if mp_active and mp_net.net.role == "guest" and mp_boss_view is not None else boss)
+    if shown_boss is not None:
+        w_txt = hud_small_font.render(f"BOSS FIGHT  |  TIER {shown_boss.tier}", True, CRIMSON)
     else:
         remaining = max(0, wave_total_enemies - wave_killed_count)
         w_txt = hud_small_font.render(f"WAVE {current_wave}  |  LEFT: {remaining}", True, SKY_BLUE)
     screen.blit(w_txt, w_txt.get_rect(center=(WIDTH // 2, 85)))
 
-    # Pause & Reset HUD buttons
-    draw_rounded_panel(screen, hud_pause_rect, (18, 20, 32, 200), PANEL_BORDER, radius=8, border_w=1)
-    p_txt = hud_small_font.render("||", True, WHITE)
-    screen.blit(p_txt, p_txt.get_rect(center=hud_pause_rect.center))
+    # Pause & Reset HUD buttons (solo only; co-op never shows them)
+    if not mp_active:
+        draw_rounded_panel(screen, hud_pause_rect, (18, 20, 32, 200), PANEL_BORDER, radius=8, border_w=1)
+        p_txt = hud_small_font.render("||", True, WHITE)
+        screen.blit(p_txt, p_txt.get_rect(center=hud_pause_rect.center))
 
-    draw_rounded_panel(screen, hud_reset_rect, (18, 20, 32, 200), PANEL_BORDER, radius=8, border_w=1)
-    r_txt = hud_small_font.render("RESET", True, WHITE)
-    screen.blit(r_txt, r_txt.get_rect(center=hud_reset_rect.center))
+        draw_rounded_panel(screen, hud_reset_rect, (18, 20, 32, 200), PANEL_BORDER, radius=8, border_w=1)
+        r_txt = hud_small_font.render("RESET", True, WHITE)
+        screen.blit(r_txt, r_txt.get_rect(center=hud_reset_rect.center))
 
 
 def draw_boss_health_bar():
+    is_guest_view = mp_active and mp_net.net.role == "guest"
+    boss = (mp_boss_view if mp_boss_view is not None else globals()["boss"]) if is_guest_view else globals()["boss"]
     if boss is None or not boss.alive:
         return
     panel_w, panel_h = 560, 62
@@ -1430,18 +1857,23 @@ def draw_boss_health_bar():
 
 
 def draw_arena(ox=0, oy=0):
+    # Only the guest renders replicated snapshots; host simulates local skeletons/pickups/boss
+    is_guest_view = mp_active and mp_net.net.role == "guest"
     screen.blit(background, (int(ox), int(oy)))
-    if boss is not None and boss.alive:
+    shown_boss = (mp_remote_boss if mp_remote_boss is not None else boss) if is_guest_view else boss
+    if shown_boss is not None and (is_guest_view or shown_boss.alive):
         screen.blit(boss_vignette, (0, 0))
     for img in afterimages:
         img.draw(screen, ox, oy)
-    for item in pickups:
+    for item in (mp_remote_pickups if is_guest_view else pickups):
         item.draw(screen, ox, oy)
-    for enemy in skeletons:
+    for enemy in (mp_remote_skeletons if is_guest_view else skeletons):
         enemy.draw(screen, ox, oy)
-    if boss is not None and boss.alive:
-        boss.draw(screen, ox, oy)
+    if shown_boss is not None and (is_guest_view or shown_boss.alive):
+        shown_boss.draw(screen, ox, oy)
     player.draw(screen, ox, oy)
+    if mp_active:
+        coop_player.draw(screen, ox, oy)
     for p in particles:
         p.draw(screen, ox, oy)
     for pop in popups:
@@ -1550,7 +1982,9 @@ def draw_home_screen(dt):
     lbl_x = 150 if CHARACTER_PACKS[selected_character_idx]["type"] == "classic" else 181
     screen.blit(hero_lbl, hero_lbl.get_rect(center=(lbl_x, 488)))
 
-    rects = get_button_rects(len(home_items), 252, width=280, height=46, gap=11)
+    rects = get_button_rects(len(home_items), 282 if len(home_items) > 4 else 252,
+                             width=280, height=36 if len(home_items) > 4 else 46,
+                             gap=6 if len(home_items) > 4 else 11)
     for i, (rect, label) in enumerate(zip(rects, home_items)):
         target = 1.0 if i == home_selected else 0.0
         home_hover[i] += (target - home_hover[i]) * min(1.0, dt * 14.0)
@@ -1796,6 +2230,10 @@ def activate_home_item(idx):
     item = home_items[idx]
     if item == "PLAY":
         begin_new_match(with_loading=True)
+    elif item == "MULTIPLAYER":
+        mp_game.mp_mode = "menu"
+        mp_game.mp_selected = 0
+        start_transition("mp_lobby")
     elif item == "CHARACTERS":
         char_cursor = selected_character_idx
         char_return_action = "home"
@@ -1858,11 +2296,109 @@ def activate_menu_item(idx):
 
 
 def activate_gameover_item(idx):
+    if coop_gameover:
+        return activate_coop_gameover_item(idx)
     item = gameover_items[idx]
     if item == "RESTART":
         begin_new_match(with_loading=True)
     elif item == "HOME SCREEN":
         start_transition("home")
+    elif item == "QUIT":
+        return False
+    return True
+
+
+def mp_submit_join():
+    code = mp_net.sanitize_code(mp_game.mp_enter_code or mp_net.net.read_code_input())
+    if len(code) < 5:
+        mp_game.set_notice("Enter all 5 characters of the room code")
+        return
+    mp_net.net.blur_code_input()
+    mp_game.mp_code_focused = False
+    mp_game.mp_code = code
+    mp_game.mp_mode = "connecting"
+    mp_game.mp_starting_timer = 0.0
+    mp_game.mp_selected = 0
+    mp_net.net.join_room(code)
+
+
+def mp_cancel_lobby():
+    mp_net.net.blur_code_input()
+    mp_game.mp_code_focused = False
+    mp_net.net.leave()
+    mp_game.mp_mode = "menu"
+    mp_game.mp_selected = 0
+
+
+def activate_mp_item(idx):
+    cmd = mp_game.lobby_command(idx)
+    if not cmd or not cmd.startswith("action:"):
+        return
+    item = cmd.split(":", 1)[1]
+    mode = mp_game.mp_mode
+    if mode == "menu":
+        if item == "CREATE ROOM":
+            code = mp_net.new_room_code()
+            mp_game.mp_code = code
+            mp_game.mp_mode = "waiting"
+            mp_game.mp_selected = 0
+            mp_net.net.create_room(code)
+        elif item == "JOIN ROOM":
+            mp_game.mp_mode = "enter_code"
+            mp_game.mp_enter_code = ""
+            mp_game.mp_selected = 0
+            mp_game.mp_code_focused = not IS_TOUCH_DEVICE
+            if mp_game.mp_code_focused:
+                mp_net.net.focus_code_input("")
+            else:
+                mp_net.net.blur_code_input()
+                mp_net.net.set_code("")
+        elif item == "CHANGE HERO":
+            global char_cursor, char_return_action
+            char_cursor = selected_character_idx
+            char_return_action = "mp_lobby"
+            start_transition("characters")
+        elif item == "BACK":
+            start_transition("home")
+    elif mode == "enter_code":
+        if item == "JOIN ROOM":
+            mp_submit_join()
+        elif item == "CANCEL":
+            mp_cancel_lobby()
+    elif mode == "waiting":
+        if item == "COPY CODE":
+            mp_net.net.copy_text(mp_game.mp_code)
+            mp_game.set_notice(f"ROOM CODE {mp_game.mp_code} COPIED!", 2.5)
+        elif item == "COPY INVITE LINK":
+            url = mp_net.net.url_with_room(mp_game.mp_code)
+            mp_net.net.copy_text(url)
+            mp_game.set_notice("INVITE LINK COPIED - SHARE IT!", 2.5)
+        elif item == "CANCEL ROOM":
+            mp_cancel_lobby()
+    elif mode in ("connecting", "starting"):
+        mp_cancel_lobby()
+
+
+def activate_spectate_item(idx):
+    mp_leave_to_home("Left the room")
+
+
+def activate_coop_gameover_item(idx):
+    item = mp_game.coop_gameover_items[idx]
+    mp_debug_trace("activate_coop_go", f"idx={idx},item={item},st={mp_net.net.status}")
+    if item == "REMATCH":
+        if mp_net.net.status != "connected" or mp_disconnect_active or mp_partner_silence >= MP_SILENCE_LIMIT:
+            mp_game.set_notice("Partner disconnected - cannot rematch", 3.5)
+            return True
+        if mp_net.net.role == "host":
+            mp_start_coop_match()
+        else:
+            mp_net.net.send({"t": "rematch"})
+            mp_game.set_notice("Waiting for host to start the rematch...", 3.0)
+    elif item == "LEAVE ROOM":
+        mp_leave_to_home("Left the room")
+    elif item == "HOME SCREEN":
+        mp_leave_to_home()
     elif item == "QUIT":
         return False
     return True
@@ -1891,24 +2427,25 @@ def mobile_touch_down(touch_key, x, y, now):
     if game_state != "playing":
         return
 
-    # HUD pause / reset buttons (also prevents synthetic mouse events from double-firing)
-    if hud_pause_rect.collidepoint((int(x), int(y))):
-        pause_selected = 0
-        game_state = "paused"
-        return
-    if hud_reset_rect.collidepoint((int(x), int(y))):
-        player.high_score = 0
-        save_high_score(0)
-        player.reset()
-        skeletons.clear()
-        boss = None
-        pending_boss_wave = False
-        pickups.clear()
-        start_wave(1)
-        char_cursor = selected_character_idx
-        char_return_action = "begin_match"
-        game_state = "characters"
-        return
+    # HUD pause / reset buttons (solo only; ignored in co-op so gestures pass through)
+    if not mp_active:
+        if hud_pause_rect.collidepoint((int(x), int(y))):
+            pause_selected = 0
+            game_state = "paused"
+            return
+        if hud_reset_rect.collidepoint((int(x), int(y))):
+            player.high_score = 0
+            save_high_score(0)
+            player.reset()
+            skeletons.clear()
+            boss = None
+            pending_boss_wave = False
+            pickups.clear()
+            start_wave(1)
+            char_cursor = selected_character_idx
+            char_return_action = "begin_match"
+            game_state = "characters"
+            return
 
     side = 1 if x >= WIDTH / 2 else -1
     mobile_touches[touch_key] = {
@@ -1920,8 +2457,7 @@ def mobile_touch_down(touch_key, x, y, now):
     # Double tap -> dash
     if (now - mobile_last_tap_time <= MOBILE_DOUBLE_TAP_WINDOW
             and math.hypot(x - mobile_last_tap_pos[0], y - mobile_last_tap_pos[1]) <= MOBILE_DOUBLE_TAP_DIST):
-        player.direction = side
-        player.start_dash()
+        local_dash(side)
         mobile_last_tap_time = -10.0
     else:
         mobile_last_tap_time = now
@@ -1941,10 +2477,9 @@ def mobile_touch_move(touch_key, x, y, now):
         return
 
     if abs(dx) >= abs(dy) * 1.05:
-        player.direction = 1 if dx > 0 else -1
-        player.start_attack()
+        local_attack(1 if dx > 0 else -1)
     elif dy < 0:
-        player.queue_jump()
+        local_jump()
     else:
         return
     t["swipe_x"], t["swipe_y"] = x, y
@@ -1960,10 +2495,9 @@ def mobile_touch_up(touch_key, x, y, now):
         dy = y - t["swipe_y"]
         if math.hypot(dx, dy) >= MOBILE_SWIPE_DIST:
             if abs(dx) >= abs(dy) * 1.05:
-                player.direction = 1 if dx > 0 else -1
-                player.start_attack()
+                local_attack(1 if dx > 0 else -1)
             elif dy < 0:
-                player.queue_jump()
+                local_jump()
     _mobile_recompute_dir()
 
 
@@ -1981,6 +2515,474 @@ def draw_mobile_controls_hint():
 
 
 # ---------------------------------------------------------------------------
+# Shared Match Simulation (solo host & co-op host; guest renders snapshots)
+# ---------------------------------------------------------------------------
+def simulate_match(dt):
+    global current_wave, wave_total_enemies, wave_spawned_count
+    global wave_between_timer, spawn_timer, boss, pending_boss_wave
+    global wave_banner_timer, wave_banner_title, wave_banner_sub
+    global wave_killed_count, last_kill_x, shake_timer, shake_intensity
+    global particles, popups, skeletons, pickups, afterimages
+    global mp_team_score, mp_team_high, mp_new_record, coop_gameover
+
+    if shake_timer > 0:
+        shake_timer = max(0.0, shake_timer - dt)
+        if shake_timer <= 0:
+            shake_intensity = 0.0
+
+    if wave_banner_timer > 0:
+        wave_banner_timer = max(0.0, wave_banner_timer - dt)
+
+    # Wave progression & Spawner
+    if wave_between_timer > 0:
+        wave_between_timer -= dt
+        if wave_between_timer <= 0:
+            if pending_boss_wave:
+                start_boss_fight(current_wave // 5)
+            else:
+                start_wave(current_wave + 1)
+    elif boss is None:
+        if wave_spawned_count < wave_total_enemies:
+            spawn_timer += dt
+            if spawn_timer >= get_spawn_interval():
+                spawn_skeleton()
+                spawn_timer = 0.0
+        elif len(skeletons) == 0:
+            drop_x = max(120, min(WIDTH - 120, last_kill_x))
+            pickups.append(Pickup(drop_x, "heart"))
+            wave_between_timer = 2.6
+            wave_banner_timer = 2.4
+            wave_banner_title = f"WAVE {current_wave} CLEARED!"
+            if current_wave % 5 == 0:
+                pending_boss_wave = True
+                wave_banner_sub = "Grab the Heart! Boss Approaching!"
+            else:
+                wave_banner_sub = "Grab the Heart for +25 HP!"
+
+    keys = pygame.key.get_pressed()
+    fighters = [player, coop_player] if mp_active else [player]
+
+    # Local hero: full local physics;Partner hero: driven by guest's network input
+    if not player.dead and player.health > 0:
+        player.update(dt, keys, particles, afterimages, touch_dir=mobile_move_dir)
+    if mp_active:
+        guest_input["age"] = guest_input.get("age", 0.0) + dt
+        mp_apply_guest_input(dt)
+
+    # Death fade-out for fallen heroes
+    for f in fighters:
+        if not f.dead and f.health <= 0:
+            f.health = 0
+            f.dead = True
+            f.fade_alpha = 255.0
+            play_sfx(hero_hit_sound, restart=True)
+            mp_emit_sfx("hurt")
+            mp_emit_fx("burst", f.x + 96, f.y + 70, CRIMSON, 14)
+            shake_timer = 0.22
+            shake_intensity = 7.0
+        if f.dead and f.fade_alpha > 0:
+            f.fade_alpha = max(0.0, f.fade_alpha - dt * 220.0)
+
+    alive = [f for f in fighters if not f.dead and f.health > 0]
+    targets = alive if alive else fighters
+
+    # Boss combat & update
+    if boss is not None:
+        boss.update(dt, targets)
+        if not boss.dying:
+            if boss.attacking and not boss.hit_registered and 0.36 <= boss.attack_timer <= 0.72:
+                for f in alive:
+                    if boss.attack_hitbox.colliderect(f.body_hitbox):
+                        damage_fighter(f, boss.damage)
+                        boss.hit_registered = True
+                        break
+
+            for f in alive:
+                if f.attack_active and id(boss) not in f.hit_enemies:
+                    if f.attack_hitbox.colliderect(boss.body_hitbox):
+                        boss.take_damage(15, f, particles, popups)
+                        f.hit_enemies.add(id(boss))
+                        shake_timer = 0.12
+                        shake_intensity = 4.5
+                        mp_emit_sfx("growl" if boss.dying else "boss_hit")
+                        mp_emit_fx("burst", boss.foot_x, boss.foot_y - 100, GOLD_BRIGHT, 8)
+                if f.dashing and boss.dash_hit_cooldown <= 0:
+                    if f.body_hitbox.colliderect(boss.body_hitbox):
+                        boss.take_damage(20, f, particles, popups)
+                        boss.dash_hit_cooldown = 0.40
+                        shake_timer = 0.14
+                        shake_intensity = 5.5
+                        mp_emit_sfx("growl" if boss.dying else "boss_hit")
+
+        if not boss.alive:
+            pickups.append(Pickup(max(120, min(WIDTH - 120, boss.foot_x)), "heart"))
+            boss = None
+            pending_boss_wave = False
+            wave_between_timer = 2.6
+            wave_banner_timer = 2.4
+            wave_banner_title = "DRAGON LORD VANQUISHED!"
+            wave_banner_sub = "Grab the Heart! Next Wave Soon..."
+
+    for enemy in skeletons:
+        if not enemy.alive:
+            continue
+
+        enemy.update(dt, targets)
+        if enemy.dying:
+            continue
+
+        # Enemy hits any living hero
+        if enemy.attacking and not enemy.hit_registered:
+            for f in alive:
+                if enemy.attack_hitbox.colliderect(f.body_hitbox):
+                    skel_dmg = DIFFICULTIES[settings["difficulty_idx"]]["skeleton_dmg"]
+                    damage_fighter(f, skel_dmg)
+                    enemy.hit_registered = True
+                    break
+
+        # Either hero's sword can slay the skeleton
+        for f in alive:
+            if f.attack_active and id(enemy) not in f.hit_enemies and not enemy.dying:
+                if f.attack_hitbox.colliderect(enemy.body_hitbox):
+                    enemy.start_death(f, particles, popups)
+                    f.hit_enemies.add(id(enemy))
+                    shake_timer = 0.10
+                    shake_intensity = 4.0
+                    wave_killed_count += 1
+                    last_kill_x = enemy.x + 96
+                    mp_emit_fx("burst", enemy.x + 96, enemy.y + 60, GOLD_BRIGHT, 10)
+
+            # Either hero's dash can slay the skeleton
+            if f.dashing and f.dash_kills < 5 and not enemy.dying:
+                if f.body_hitbox.colliderect(enemy.body_hitbox):
+                    enemy.start_death(f, particles, popups)
+                    f.dash_kills += 1
+                    shake_timer = 0.12
+                    shake_intensity = 5.0
+                    wave_killed_count += 1
+                    last_kill_x = enemy.x + 96
+                    mp_emit_fx("burst", enemy.x + 96, enemy.y + 60, GOLD_BRIGHT, 10)
+
+    skeletons = [e for e in skeletons if e.alive]
+
+    # Pickups update & collection (either hero can grab)
+    for item in pickups:
+        item.update(dt)
+        if item.alive:
+            for f in alive:
+                if f.body_hitbox.colliderect(item.rect):
+                    item.alive = False
+                    if item.kind == "heart":
+                        healed = min(25, f.max_health - f.health)
+                        f.health = min(f.max_health, f.health + 25)
+                        popups.append(FloatingText(item.x, item.y - 20, f"+{healed if healed > 0 else 25} HP", EMERALD))
+                        mp_emit_fx("txt", item.x, item.y - 20, EMERALD, f"+{healed if healed > 0 else 25} HP")
+                        mp_emit_fx("burst", item.x, item.y, CRIMSON, 12)
+                        for _ in range(12):
+                            particles.append(
+                                Particle(
+                                    item.x, item.y,
+                                    random.uniform(-120, 120), random.uniform(-140, -20),
+                                    random.uniform(2.5, 4.5), random.choice([CRIMSON, (255, 160, 180)]),
+                                    random.uniform(0.3, 0.55), gravity=260.0,
+                                )
+                            )
+                    break
+    pickups = [item for item in pickups if item.alive]
+
+    for p in particles:
+        p.update(dt)
+    particles = [p for p in particles if p.life > 0]
+
+    for pop in popups:
+        pop.update(dt)
+    popups = [pop for pop in popups if pop.life > 0]
+
+    for img in afterimages:
+        img.update(dt)
+    afterimages = [img for img in afterimages if img.life > 0]
+
+    if mp_active:
+        mp_team_score = player.score + coop_player.score
+        if mp_team_score > mp_team_high:
+            mp_team_high = mp_team_score
+            record_high_score(mp_team_high)
+        mp_new_record = mp_team_score > mp_high_at_start
+        player.high_score = coop_player.high_score = mp_team_high
+        if player.dead and coop_player.dead and game_state in ("playing", "spectating"):
+            coop_gameover = True
+            gameover_selected = 0
+            start_transition("game_over")
+        elif active_player.dead and game_state == "playing":
+            mp_game.spectate_selected = 0
+            start_transition("spectating")
+    elif player.dead and game_state == "playing":
+        gameover_selected = 0
+        start_transition("game_over")
+
+
+# ---------------------------------------------------------------------------
+# 2-Player Co-op Networking Protocol (host authoritative)
+# ---------------------------------------------------------------------------
+def mp_start_coop_match():
+    mp_debug_trace("start_coop_match")
+    global mp_active, mp_team_high, mp_high_at_start, active_player
+    mp_reset_disconnect_state()
+    active_player = player
+    mp_active = True
+    mp_team_high = max(player.high_score, coop_player.high_score)
+    mp_high_at_start = mp_team_high
+    player.high_score = coop_player.high_score = mp_team_high
+    mp_game.mp_mode = "in_game"
+    mp_game.mp_notice_timer = 0.0
+    begin_new_match(with_loading=True, force_transition=True)
+    mp_net.net.send({
+        "t": "start",
+        "host_char": player.char_idx,
+        "guest_char": coop_player.char_idx,
+        "difficulty": settings["difficulty_idx"],
+        "high": mp_team_high,
+    })
+
+
+def mp_build_state():
+    return {
+        "t": "state",
+        "wave": current_wave,
+        "rem": max(0, wave_total_enemies - wave_killed_count),
+        "banner": [round(wave_banner_timer, 2), wave_banner_title, wave_banner_sub],
+        "players": [mp_game.pack_fighter(player), mp_game.pack_fighter(coop_player)],
+        "enemies": [mp_game.pack_skeleton(e) for e in skeletons],
+        "boss": mp_game.pack_boss(boss) if boss is not None else None,
+        "pickups": [[round(item.x), round(item.y), item.kind] for item in pickups],
+        "shake": [round(shake_timer, 2), shake_intensity],
+        "fx": mp_fx[:40],
+        "sfx": mp_sfx[:8],
+        "scores": [player.score, coop_player.score],
+        "high": mp_team_high,
+        "new": 1 if mp_new_record else 0,
+        "over": 1 if coop_gameover else 0,
+        "dc": [1 if mp_disconnect_active else 0, round(mp_disconnect_timer, 2), mp_disconnect_reason],
+    }
+
+
+def mp_apply_state(s, dt):
+    global current_wave, wave_killed_count, wave_banner_timer, wave_banner_title, wave_banner_sub
+    global shake_timer, shake_intensity, mp_remote_skeletons, mp_remote_boss, mp_remote_pickups
+    global mp_boss_view, mp_team_score, mp_team_high, mp_new_record, gameover_selected
+    global coop_gameover, mp_disconnect_active, mp_disconnect_timer, mp_disconnect_reason
+
+    current_wave = s["wave"]
+    wave_killed_count = max(0, wave_total_enemies - s["rem"])
+    wave_banner_timer, wave_banner_title, wave_banner_sub = s["banner"]
+    shake_timer, shake_intensity = s["shake"]
+    dc = s.get("dc")
+    if dc is not None:
+        mp_disconnect_active = bool(dc[0])
+        mp_disconnect_timer = float(dc[1])
+        mp_disconnect_reason = str(dc[2] or "")
+    mp_team_score = s["scores"][0] + s["scores"][1]
+    mp_team_high = s["high"]
+    mp_new_record = bool(s["new"])
+    player.score, coop_player.score = s["scores"]
+    player.high_score = coop_player.high_score = mp_team_high
+
+    smooth = min(1.0, dt * 22.0)
+    for f, d in ((player, s["players"][0]), (coop_player, s["players"][1])):
+        px, py = f.x, f.y
+        mp_game.unpack_fighter(f, d)
+        f.x = px + (d["x"] - px) * smooth
+        f.y = py + (d["y"] - py) * smooth
+        f.update_hitbox()
+        if f.dead and f.fade_alpha > 0:
+            f.fade_alpha = max(0.0, f.fade_alpha - dt * 220.0)
+
+    mp_remote_skeletons = [mp_game.RemoteSkeleton(d) for d in s["enemies"]]
+    bd = s["boss"]
+    if bd is not None:
+        if mp_remote_boss is None:
+            mp_remote_boss = mp_game.RemoteBoss(bd)
+        else:
+            mp_remote_boss.apply(bd)
+        if mp_boss_view is None:
+            mp_boss_view = type("BossView", (), {})()
+        mp_boss_view.tier = bd["tier"]
+        mp_boss_view.hp = bd["hp"]
+        mp_boss_view.max_hp = bd["max"]
+        mp_boss_view.display_hp = bd["dh"]
+        mp_boss_view.alive = bool(bd["alive"])
+    else:
+        mp_remote_boss = None
+        mp_boss_view = None
+    mp_remote_pickups = [mp_game.make_remote_pickup(x, y, kind) for x, y, kind in s["pickups"]]
+
+    mp_game.spawn_fx(s["fx"], particles, popups)
+    for snd in s["sfx"]:
+        if snd == "slash":
+            play_sfx(slash_sound, restart=True)
+        elif snd == "hurt":
+            play_sfx(hero_hit_sound, restart=True)
+        elif snd == "growl":
+            play_sfx(boss_growl_sound, restart=True)
+        elif snd == "boss_hit":
+            play_sfx(boss_hit_sound, restart=True)
+
+    if s["over"] and game_state in ("playing", "spectating") and player.dead and coop_player.dead:
+        coop_gameover = True
+        gameover_selected = 0
+        start_transition("game_over")
+    elif active_player.dead and game_state == "playing" and not (player.dead and coop_player.dead):
+        mp_game.spectate_selected = 0
+        start_transition("spectating")
+
+
+def mp_apply_guest_input(dt):
+    global guest_input, guest_prev
+    g = guest_input
+    # Drop stale input if partner's connection stalls
+    if g.get("age", 0.0) > 1.5:
+        g = {"dir": 0, "atk": 0, "jump": 0, "dash": 0, "age": 0.0}
+        guest_input = g
+    f = coop_player
+    if f.dead or f.health <= 0:
+        return
+    if g.get("atk") and not guest_prev["atk"]:
+        if g.get("face"):
+            f.direction = g["face"]
+        # start_attack plays slash on host; guest already played it locally on input
+        f.start_attack()
+    if g.get("jump") and not guest_prev["jump"]:
+        f.queue_jump()
+    if g.get("dash") and not guest_prev["dash"]:
+        if g.get("face"):
+            f.direction = g["face"]
+        f.start_dash()
+    guest_prev = {"atk": int(bool(g.get("atk"))), "jump": int(bool(g.get("jump"))), "dash": int(bool(g.get("dash")))}
+    f.update(dt, EMPTY_KEYS, particles, afterimages, touch_dir=g.get("dir", 0))
+
+
+def mp_handle_msg(msg):
+    try:
+        _mp_handle_msg(msg)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        print("MP message error:", type(e).__name__, e)
+        mp_game.set_notice("Sync hiccup - reconnecting...", 2.0)
+
+
+def _mp_handle_msg(msg):
+    global mp_active, mp_team_high, mp_high_at_start, coop_gameover, guest_input, active_player
+    t = msg.get("t")
+    net = mp_net.net
+    if t == "hello":
+        if net.role == "host":
+            if not mp_active:
+                set_fighter_character(coop_player, msg.get("char", 0))
+                mp_start_coop_match()
+            else:
+                # Guest retries hello until it receives start; keep replying
+                mp_net.net.send({
+                    "t": "start",
+                    "host_char": player.char_idx,
+                    "guest_char": coop_player.char_idx,
+                    "difficulty": settings["difficulty_idx"],
+                    "high": mp_team_high,
+                })
+    elif t == "start":
+        if net.role == "guest" and not mp_active:
+            set_fighter_character(player, msg.get("host_char", 0))
+            set_fighter_character(coop_player, msg.get("guest_char", 0))
+            settings["difficulty_idx"] = msg.get("difficulty", 1)
+            mp_team_high = msg.get("high", player.high_score)
+            mp_high_at_start = mp_team_high
+            player.high_score = coop_player.high_score = mp_team_high
+            active_player = coop_player
+            mp_active = True
+            coop_gameover = False
+            mp_game.mp_mode = "in_game"
+            mp_game.mp_notice_timer = 0.0
+            begin_new_match(with_loading=True, force_transition=True)
+    elif t == "input":
+        if net.role == "host":
+            msg["age"] = 0.0
+            guest_input = msg
+    elif t == "state":
+        if net.role == "guest":
+            if not mp_active:
+                # Missed the start packet but host is already simulating
+                mp_handle_msg({"t": "start", "host_char": selected_character_idx,
+                               "guest_char": selected_character_idx})
+            mp_apply_state(msg, 1.0 / max(30.0, FPS))
+    elif t == "rematch":
+        if net.role == "host" and mp_active:
+            mp_start_coop_match()
+    elif t == "ping":
+        pass
+    elif t == "end_inactive_match":
+        if mp_active and game_state != "game_over" and not coop_gameover:
+            mp_finish_disconnect_gameover(str(msg.get("reason") or "Partner disconnected"), notify=False)
+    elif t == "leave":
+        if mp_active:
+            if game_state == "game_over" or coop_gameover:
+                mp_game.set_notice("Your partner left the room", 4.0)
+                net.leave()
+            else:
+                mp_begin_disconnect_countdown("Partner left the game", cancelable=False)
+
+
+def mp_handle_net_events(items):
+    global mp_hello_timer
+    net = mp_net.net
+    global mp_partner_silence
+    for item in items:
+        t = item.get("type")
+        d = item.get("data")
+        if mp_active and t in ("msg", "connected"):
+            mp_partner_silence = 0.0
+        if t == "disconnected" and mp_active:
+            if game_state == "game_over" or coop_gameover:
+                mp_game.set_notice("Partner disconnected", 4.0)
+                net.leave()
+            else:
+                mp_begin_disconnect_countdown("Partner disconnected", cancelable=False)
+            continue
+        elif t == "error":
+            dtext = str(d or "")
+            low = dtext.lower()
+            if mp_active:
+                if game_state == "game_over" or coop_gameover:
+                    mp_game.set_notice("Connection lost", 4.0)
+                    net.leave()
+                else:
+                    mp_begin_disconnect_countdown("Connection lost", cancelable=False)
+                continue
+            if mp_game.mp_mode == "menu":
+                net.leave()
+                continue
+            if "unavailable-id" in low:
+                msg = "Room code busy - tap CREATE ROOM again"
+            elif "peer-unavailable" in low or "not found" in low or "unavailable" in low:
+                msg = "Room not found - check code and try again"
+            elif "timeout" in low or "timed out" in low:
+                msg = "Connection timed out - try again"
+            else:
+                msg = "Connection error - try again"
+            mp_cancel_lobby()
+            mp_game.set_notice(msg, 4.5)
+        elif t == "connected":
+            if not mp_active:
+                mp_game.mp_mode = "starting"
+                mp_game.mp_starting_timer = 0.0
+                mp_hello_timer = 0.0
+            net.send({"t": "hello", "char": selected_character_idx})
+        elif t == "status" and d == "waiting" and mp_game.mp_mode == "waiting":
+            mp_game.set_notice("Room created - waiting for player 2", 2.0)
+        elif t == "status" and d == "connecting" and mp_game.mp_mode == "connecting":
+            mp_game.set_notice("Connecting...", 2.0)
+
+
+# ---------------------------------------------------------------------------
 # Main Loop (async for desktop & pygbag web/mobile compatibility)
 # ---------------------------------------------------------------------------
 async def main():
@@ -1993,15 +2995,64 @@ async def main():
     global fade_alpha, fade_dir, fade_callback
     global MOBILE_CONTROLS, mobile_touches, mobile_move_dir
     global mobile_last_tap_time, mobile_last_tap_pos, mobile_last_finger_time
+    global mp_state_timer, mp_input_timer, mp_hello_timer, guest_input, mp_ping_timer, mp_partner_silence
 
     clock = pygame.time.Clock()
     running = True
     active_rects = []
+    net = mp_net.net
+    title_timer = 0.0
+
+    def update_window_title(dt):
+        nonlocal title_timer
+        if not MP_DEBUG:
+            return
+        title_timer += dt
+        if title_timer < 0.25:
+            return
+        title_timer = 0.0
+        try:
+            _platform.document.title = (
+                f"LK {MP_BUILD} tk={pygame.time.get_ticks()} gs={game_state} m={mp_game.mp_mode} "
+                f"{net.role or '-'} st={net.status} act={int(mp_active)} tx={net.tx} rx={net.rx} "
+                f"room={net.room} code={mp_game.mp_enter_code} dc={int(mp_disconnect_active)}:{mp_disconnect_timer:.1f} st={net.status} sel={gameover_selected}"
+            )
+        except Exception:
+            pass
+
+    # Auto-join via invite link ?room=XXXXX
+    if IS_WEB:
+        auto_code = net.auto_join_room()
+        if auto_code:
+            mp_game.mp_enter_code = auto_code
+            mp_submit_join()
+            game_state = "mp_lobby"
+            loading_progress = loading_duration
 
     while running:
         dt = min(clock.tick(FPS) / 1000.0, 0.05)
+        ensure_audio_running(dt)
 
-        if game_state != "playing" and mobile_touches:
+        # Network poll runs every frame (pygbag yields to JS on asyncio.sleep(0))
+        if net.available:
+            events = net.poll()
+            if events:
+                mp_handle_net_events(events)
+            msgs = net.take_messages()
+            if mp_active and msgs:
+                mp_partner_silence = 0.0
+            for msg in msgs:
+                if isinstance(msg, dict):
+                    mp_handle_msg(msg)
+            net.read_code_input()
+
+        if mp_active:
+            mp_update_disconnect_timer(dt)
+
+        mp_debug_tick()
+        update_window_title(dt)
+
+        if game_state != "playing" and game_state != "spectating" and mobile_touches:
             mobile_touches.clear()
             mobile_move_dir = 0
             mobile_last_tap_time = -10.0
@@ -2051,6 +3102,10 @@ async def main():
                             menu_selected = i
                         elif game_state == "game_over":
                             gameover_selected = i
+                        elif game_state == "mp_lobby":
+                            mp_game.mp_selected = i
+                        elif game_state == "spectating":
+                            mp_game.spectate_selected = i
 
             if event.type == pygame.MOUSEBUTTONUP and event.button == 1:
                 if game_state == "playing" and MOBILE_CONTROLS and "mouse" in mobile_touches and getattr(event, "touch", False):
@@ -2067,7 +3122,7 @@ async def main():
                     MOBILE_CONTROLS = True
                     mobile_touch_down("mouse", event.pos[0], event.pos[1], now)
                     continue
-                if game_state == "playing":
+                if game_state == "playing" and not mp_active:
                     if hud_pause_rect.collidepoint(event.pos):
                         pause_selected = 0
                         game_state = "paused"
@@ -2100,6 +3155,9 @@ async def main():
                                 if char_return_action == "begin_match":
                                     char_return_action = "home"
                                     begin_new_match(with_loading=False)
+                                elif char_return_action == "mp_lobby":
+                                    char_return_action = "home"
+                                    start_transition("mp_lobby")
                                 else:
                                     start_transition("home")
                             elif game_state == "paused":
@@ -2115,20 +3173,25 @@ async def main():
                                     activate_menu_item(i)
                             elif game_state == "game_over":
                                 running = activate_gameover_item(i)
+                            elif game_state == "mp_lobby":
+                                activate_mp_item(i)
+                            elif game_state == "spectating":
+                                activate_spectate_item(i)
                             break
 
             # Keyboard controls
             if event.type == pygame.KEYDOWN:
                 if game_state == "playing":
                     if event.key in (pygame.K_ESCAPE, pygame.K_p):
-                        pause_selected = 0
-                        game_state = "paused"
+                        if not mp_active:
+                            pause_selected = 0
+                            game_state = "paused"
                     elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_e):
-                        player.start_attack()
+                        local_attack()
                     elif event.key in (pygame.K_UP, pygame.K_w, pygame.K_SPACE):
-                        player.queue_jump()
+                        local_jump()
                     elif event.key in (pygame.K_q, pygame.K_LSHIFT, pygame.K_RSHIFT):
-                        player.start_dash()
+                        local_dash()
 
                 elif game_state == "home":
                     if event.key in (pygame.K_UP, pygame.K_w):
@@ -2186,12 +3249,45 @@ async def main():
                         activate_menu_item(menu_selected)
 
                 elif game_state == "game_over":
+                    items = mp_game.coop_gameover_items if coop_gameover else gameover_items
                     if event.key in (pygame.K_UP, pygame.K_w):
-                        gameover_selected = (gameover_selected - 1) % len(gameover_items)
+                        gameover_selected = (gameover_selected - 1) % len(items)
                     elif event.key in (pygame.K_DOWN, pygame.K_s):
-                        gameover_selected = (gameover_selected + 1) % len(gameover_items)
+                        gameover_selected = (gameover_selected + 1) % len(items)
                     elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
                         running = activate_gameover_item(gameover_selected)
+
+                elif game_state == "mp_lobby":
+                    if mp_game.mp_mode == "enter_code" and mp_game.mp_code_focused:
+                        # Hidden HTML input owns typing; don't let W/S/Space navigate keypad
+                        if event.key == pygame.K_ESCAPE:
+                            mp_cancel_lobby()
+                        elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                            if len(mp_game.mp_enter_code) == 5:
+                                mp_submit_join()
+                            else:
+                                mp_game.set_notice("Enter all 5 characters of the room code")
+                        continue
+                    count = max(1, len(mp_game.lobby_targets))
+                    if event.key in (pygame.K_UP, pygame.K_w):
+                        mp_game.mp_selected = (mp_game.mp_selected - 1) % count
+                    elif event.key in (pygame.K_DOWN, pygame.K_s):
+                        mp_game.mp_selected = (mp_game.mp_selected + 1) % count
+                    elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
+                        activate_mp_item(mp_game.mp_selected)
+                    elif event.key == pygame.K_ESCAPE:
+                        if mp_game.mp_mode == "menu":
+                            start_transition("home")
+                        else:
+                            mp_cancel_lobby()
+
+                elif game_state == "spectating":
+                    if event.key in (pygame.K_UP, pygame.K_w):
+                        mp_game.spectate_selected = (mp_game.spectate_selected - 1) % len(mp_game.spectate_items)
+                    elif event.key in (pygame.K_DOWN, pygame.K_s):
+                        mp_game.spectate_selected = (mp_game.spectate_selected + 1) % len(mp_game.spectate_items)
+                    elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
+                        activate_spectate_item(mp_game.spectate_selected)
 
         if not running:
             break
@@ -2217,174 +3313,116 @@ async def main():
             active_rects = draw_menu_screen(dt)
 
         elif game_state == "game_over":
-            active_rects = draw_game_over_screen(dt)
+            if coop_gameover:
+                active_rects = mp_game.draw_coop_game_over(
+                    dt, mp_team_score, mp_team_high,
+                    player.score, coop_player.score, mp_new_record,
+                )
+            else:
+                active_rects = draw_game_over_screen(dt)
+
+        elif game_state == "mp_lobby":
+            if mp_game.mp_mode == "connecting":
+                mp_game.mp_starting_timer += dt
+                if mp_game.mp_starting_timer > 24.0:
+                    mp_cancel_lobby()
+                    mp_game.set_notice("Connection timed out - check code and try again", 4.5)
+            if mp_game.mp_mode == "starting":
+                mp_game.mp_starting_timer += dt
+                mp_hello_timer += dt
+                if mp_hello_timer >= 0.5:
+                    mp_hello_timer = 0.0
+                    net.send({"t": "hello", "char": selected_character_idx})
+                if mp_game.mp_starting_timer > 20.0:
+                    mp_cancel_lobby()
+                    mp_game.set_notice("Match start timed out - try again", 4.0)
+            # Desktop keyboard input for the 5-character room code
+            if mp_game.mp_mode == "enter_code" and mp_game.mp_code_focused:
+                typed = net.read_code_input()
+                mp_game.mp_enter_code = mp_net.sanitize_code(typed)
+                if len(mp_game.mp_enter_code) == 5:
+                    mp_submit_join()
+            active_rects = mp_game.draw_mp_lobby(dt, net, selected_character_idx)
+
+        elif game_state == "spectating":
+            if mp_active and net.role == "host":
+                simulate_match(dt)
+            else:
+                wave_banner_timer = max(0.0, wave_banner_timer - dt)
+                shake_timer = max(0.0, shake_timer - dt)
+                for p in particles:
+                    p.update(dt)
+                particles = [p for p in particles if p.life > 0]
+                for pop in popups:
+                    pop.update(dt)
+                popups = [pop for pop in popups if pop.life > 0]
+            active_rects = mp_game.draw_spectating(dt, net)
+            if mp_disconnect_active:
+                rem = max(0.0, MP_PARTNER_TIMER_SEC - mp_disconnect_timer)
+                mp_game.draw_mp_disconnect_overlay(rem, mp_disconnect_reason)
 
         elif game_state == "playing":
-            if wave_banner_timer > 0:
+            if not mp_active or net.role == "host":
+                simulate_match(dt)
+            else:
+                # Guest interpolates particles/popups between host snapshots
                 wave_banner_timer = max(0.0, wave_banner_timer - dt)
-
-            # Wave progression & Spawner
-            if wave_between_timer > 0:
-                wave_between_timer -= dt
-                if wave_between_timer <= 0:
-                    if pending_boss_wave:
-                        start_boss_fight(current_wave // 5)
-                    else:
-                        start_wave(current_wave + 1)
-            elif boss is None:
-                if wave_spawned_count < wave_total_enemies:
-                    spawn_timer += dt
-                    if spawn_timer >= get_spawn_interval():
-                        spawn_skeleton()
-                        spawn_timer = 0.0
-                elif len(skeletons) == 0:
-                    # Wave cleared! Drop a heart pickup & start brief rest before next wave (or boss)
-                    drop_x = max(120, min(WIDTH - 120, last_kill_x))
-                    pickups.append(Pickup(drop_x, "heart"))
-                    wave_between_timer = 2.6
-                    wave_banner_timer = 2.4
-                    wave_banner_title = f"WAVE {current_wave} CLEARED!"
-                    if current_wave % 5 == 0:
-                        pending_boss_wave = True
-                        wave_banner_sub = "Grab the Heart! Boss Approaching!"
-                    else:
-                        wave_banner_sub = "Grab the Heart for +25 HP!"
-
-            keys = pygame.key.get_pressed()
-            player.update(dt, keys, particles, afterimages, touch_dir=mobile_move_dir)
-
-            # Boss combat & update
-            if boss is not None:
-                boss.update(dt, player)
-                if not boss.dying:
-                    # Boss hits player during active frames of swing
-                    if boss.attacking and not boss.hit_registered and 0.36 <= boss.attack_timer <= 0.72:
-                        if boss.attack_hitbox.colliderect(player.body_hitbox):
-                            player.health = max(0, player.health - boss.damage)
-                            player.hurt_flash_timer = 0.32
-                            boss.hit_registered = True
-                            play_sfx(hero_hit_sound, restart=True)
-                            shake_timer = 0.18
-                            shake_intensity = 6.5
-                            popups.append(FloatingText(player.x + 96, player.y + 20, f"-{boss.damage}", CRIMSON))
-                            if player.health == 0:
-                                gameover_selected = 0
-                                start_transition("game_over")
-
-                    # Player sword hits boss
-                    if player.attack_active and id(boss) not in player.hit_enemies:
-                        if player.attack_hitbox.colliderect(boss.body_hitbox):
-                            boss.take_damage(15, player, particles, popups)
-                            player.hit_enemies.add(id(boss))
-                            shake_timer = 0.12
-                            shake_intensity = 4.5
-
-                    # Player dash hits boss
-                    if player.dashing and boss.dash_hit_cooldown <= 0:
-                        if player.body_hitbox.colliderect(boss.body_hitbox):
-                            boss.take_damage(20, player, particles, popups)
-                            boss.dash_hit_cooldown = 0.40
-                            shake_timer = 0.14
-                            shake_intensity = 5.5
-
-                if not boss.alive:
-                    pickups.append(Pickup(max(120, min(WIDTH - 120, boss.foot_x)), "heart"))
-                    boss = None
-                    pending_boss_wave = False
-                    wave_between_timer = 2.6
-                    wave_banner_timer = 2.4
-                    wave_banner_title = "DRAGON LORD VANQUISHED!"
-                    wave_banner_sub = "Grab the Heart! Next Wave Soon..."
-
-            for enemy in skeletons:
-                if not enemy.alive:
-                    continue
-
-                enemy.update(dt, player)
-                if enemy.dying:
-                    continue
-
-                # Enemy hits player
-                if enemy.attacking and not enemy.hit_registered:
-                    if enemy.attack_hitbox.colliderect(player.body_hitbox):
-                        skel_dmg = DIFFICULTIES[settings["difficulty_idx"]]["skeleton_dmg"]
-                        player.health = max(0, player.health - skel_dmg)
-                        player.hurt_flash_timer = 0.30
-                        enemy.hit_registered = True
-                        play_sfx(hero_hit_sound, restart=True)
-                        shake_timer = 0.14
-                        shake_intensity = 5.0
-                        popups.append(FloatingText(player.x + 96, player.y + 20, f"-{skel_dmg}", CRIMSON))
-                        if player.health == 0:
-                            gameover_selected = 0
-                            start_transition("game_over")
-
-                # Player sword attack hits enemy (supports hitting multiple in swing)
-                if player.attack_active and id(enemy) not in player.hit_enemies:
-                    if player.attack_hitbox.colliderect(enemy.body_hitbox):
-                        enemy.start_death(player, particles, popups)
-                        player.hit_enemies.add(id(enemy))
-                        shake_timer = 0.10
-                        shake_intensity = 4.0
-                        wave_killed_count += 1
-                        last_kill_x = enemy.x + 96
-
-                # Player dash attack hits enemy
-                if player.dashing and player.dash_kills < 5 and not enemy.dying:
-                    if player.body_hitbox.colliderect(enemy.body_hitbox):
-                        enemy.start_death(player, particles, popups)
-                        player.dash_kills += 1
-                        shake_timer = 0.12
-                        shake_intensity = 5.0
-                        wave_killed_count += 1
-                        last_kill_x = enemy.x + 96
-
-            skeletons = [e for e in skeletons if e.alive]
-
-            # Pickups update & collection
-            for item in pickups:
-                item.update(dt)
-                if item.alive and player.body_hitbox.colliderect(item.rect):
-                    item.alive = False
-                    if item.kind == "heart":
-                        healed = min(25, player.max_health - player.health)
-                        player.health = min(player.max_health, player.health + 25)
-                        popups.append(FloatingText(item.x, item.y - 20, f"+{healed if healed > 0 else 25} HP", EMERALD))
-                        for _ in range(12):
-                            particles.append(
-                                Particle(
-                                    item.x,
-                                    item.y,
-                                    random.uniform(-120, 120),
-                                    random.uniform(-140, -20),
-                                    random.uniform(2.5, 4.5),
-                                    random.choice([CRIMSON, (255, 160, 180)]),
-                                    random.uniform(0.3, 0.55),
-                                    gravity=260.0,
-                                )
-                            )
-            pickups = [item for item in pickups if item.alive]
-
-            for p in particles:
-                p.update(dt)
-            particles = [p for p in particles if p.life > 0]
-
-            for pop in popups:
-                pop.update(dt)
-            popups = [pop for pop in popups if pop.life > 0]
-
-            for img in afterimages:
-                img.update(dt)
-            afterimages = [img for img in afterimages if img.life > 0]
+                shake_timer = max(0.0, shake_timer - dt)
+                for p in particles:
+                    p.update(dt)
+                particles = [p for p in particles if p.life > 0]
+                for pop in popups:
+                    pop.update(dt)
+                popups = [pop for pop in popups if pop.life > 0]
 
             # Screen shake offset
             ox = oy = 0.0
             if shake_timer > 0:
-                shake_timer = max(0.0, shake_timer - dt)
                 ox = random.uniform(-shake_intensity, shake_intensity)
                 oy = random.uniform(-shake_intensity, shake_intensity)
-
             draw_arena(ox, oy)
+            if mp_disconnect_active:
+                rem = max(0.0, MP_PARTNER_TIMER_SEC - mp_disconnect_timer)
+                mp_game.draw_mp_disconnect_overlay(rem, mp_disconnect_reason)
+
+        # -----------------------------------------------------------------------
+        # Co-op networking: send guest input / host authoritative state
+        # -----------------------------------------------------------------------
+        if mp_active and net.status == "connected" and not mp_debug_mute:
+            if net.role == "guest":
+                if game_state == "playing" and not local_fighter().dead:
+                    mp_input_timer += dt
+                    keys = pygame.key.get_pressed()
+                    move = mobile_move_dir
+                    if move == 0:
+                        move = (1 if (keys[pygame.K_RIGHT] or keys[pygame.K_d]) else 0) - (1 if (keys[pygame.K_LEFT] or keys[pygame.K_a]) else 0)
+                    if mp_input_timer >= 0.05 or mp_pending_input["atk"] or mp_pending_input["jump"] or mp_pending_input["dash"]:
+                        net.send({
+                            "t": "input",
+                            "dir": move,
+                            "face": local_fighter().direction,
+                            "atk": 1 if mp_pending_input["atk"] else 0,
+                            "jump": 1 if mp_pending_input["jump"] else 0,
+                            "dash": 1 if mp_pending_input["dash"] else 0,
+                        })
+                        mp_pending_input["atk"] = False
+                        mp_pending_input["jump"] = False
+                        mp_pending_input["dash"] = False
+                        mp_input_timer = 0.0
+                        mp_ping_timer = 0.0
+                else:
+                    # Heartbeat while dead/spectating/game-over so host knows we are still connected
+                    mp_ping_timer += dt
+                    if mp_ping_timer >= 0.4:
+                        net.send({"t": "ping"})
+                        mp_ping_timer = 0.0
+            elif net.role == "host":
+                mp_state_timer += dt
+                if mp_state_timer >= 0.05 or mp_fx or mp_sfx:
+                    net.send(mp_build_state())
+                    mp_fx.clear()
+                    mp_sfx.clear()
+                    mp_state_timer = 0.0
 
         # Smooth Fade Transition Overlay
         if fade_dir != 0:
@@ -2413,4 +3451,9 @@ async def main():
 
 
 if __name__ == "__main__":
+    if MP_DEBUG:
+        try:
+            _platform.document.title = f"LK {MP_BUILD} py-enter"
+        except Exception:
+            pass
     asyncio.run(main())
