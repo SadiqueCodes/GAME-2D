@@ -1,11 +1,52 @@
-<html lang="en-us"><script src="cdn/pythons.js" type=module id="site" data-python="python3.12" data-LINES=42 data-COLUMNS=132 data-os="vtx,snd,gui" async defer>#<!--
+<html lang="en-us"><script>
+/* The WASM SDL2 audio driver asks WebAudio for a 512-frame (~10.7 ms)
+   ScriptProcessor, so any slow render frame starves it and causes clicks and
+   grainy playback. Give WebAudio 4096-frame (~85 ms) callbacks while still
+   feeding the WASM driver its expected 512 frames per call. */
+(function(){
+  if (typeof AudioContext === "undefined") return;
+  var P = AudioContext.prototype;
+  if (P.__lkSmoothAudio) return;
+  P.__lkSmoothAudio = true;
+  var orig = P.createScriptProcessor;
+  P.createScriptProcessor = function(bufferSize, nIn, nOut){
+    if (nIn !== 0 || bufferSize !== 512) return orig.call(this, bufferSize, nIn, nOut);
+    var ctx = this, BIG = window.__lkAudioBuf || 4096, chunks = BIG / bufferSize;
+    var node = orig.call(ctx, BIG, nIn, nOut);
+    var sub = ctx.createBuffer(nOut, bufferSize, ctx.sampleRate);
+    var chans = [], srcs = [];
+    for (var c = 0; c < nOut; c++) { chans.push(sub.getChannelData(c)); srcs.push(null); }
+    var evt = {outputBuffer:{numberOfChannels:nOut, length:bufferSize,
+      sampleRate:ctx.sampleRate, getChannelData:function(c){return chans[c];}},
+      inputBuffer:null, playbackTime:0};
+    var handler = null;
+    Object.defineProperty(node, "onaudioprocess", {
+      configurable:true,
+      get:function(){ return handler; },
+      set:function(fn){
+        handler = fn;
+        node.addEventListener("audioprocess", function(e){
+          if (typeof handler !== "function") return;
+          for (var c = 0; c < nOut; c++) srcs[c] = e.outputBuffer.getChannelData(c);
+          for (var k = 0; k < chunks; k++){
+            for (var c = 0; c < nOut; c++) chans[c].set(srcs[c].subarray(k*bufferSize,(k+1)*bufferSize));
+            handler(evt);
+            for (var c = 0; c < nOut; c++) srcs[c].set(chans[c], k*bufferSize);
+          }
+        });
+      }
+    });
+    return node;
+  };
+})();
+</script><script src="./cdn/pythons.js" type=module id="site" data-python="python3.12" data-LINES=42 data-COLUMNS=132 data-os="vtx,snd,gui" async defer>#<!--
 
 print("""
 Loading game.2d from game.2d.apk
     Pygbag Version : 0.9.3
     Template Version : 0.9.3
     Python  : 3.12
-    CDN URL : https://pygame-web.github.io/cdn/0.9.3/
+    CDN URL : ./cdn/
     Screen  : 1280x720
     Title   : game.2d
     Folder  : game.2d
@@ -21,20 +62,19 @@ import json
 from pathlib import Path
 
 # do not rename
-async def custom_site():
-    import embed
+async def _custom_site_inner():
+    import embed, time as _time
+    platform.window.__lk_boot_stage = "unpack"
     platform.document.body.style.background = "#0b0c14"
 
+    platform.window.infobox.style.display = "block"
+    platform.window.infobox.innerText = "Loading, please wait ..."
     platform.window.transfer.hidden = true
     platform.window.canvas.style.visibility = "visible"
 
-
     bundle = "game.2d"
-
-    # the C or js loader could do that but be explicit.
-    appdir = Path(f"/data/data/{bundle}") # /data/data/game.2d
+    appdir = Path(f"/data/data/{bundle}")
     appdir.mkdir()
-
 
     # unpack filesystem from compressed archive into work dir
     if platform.window.location.host.find('.itch.zone')>0:
@@ -44,61 +84,71 @@ async def custom_site():
                 zip_ref.extractall(appdir.as_posix())
     else:
         import tarfile
-        async with platform.fopen("game.2d.tar.gz", "rb") as archive:
+        async with platform.fopen("game.2d.tar.gz?nocache=" + str(_time.time()), "rb") as archive:
             tar = tarfile.open(fileobj=archive, mode="r:gz")
             tar.extractall(path=appdir.as_posix(), filter='tar')
             tar.close()
 
-    # preloader will change to work dir and prepend it to sys.path
+    platform.window.__lk_boot_stage = "run-main"
     platform.run_main(PyConfig, loaderhome= appdir / "assets", loadermain=None)
 
-
     # wait preloading complete : that includes images and wasm compilation of bundled modules
+    preload_t0 = _time.time()
     while embed.counter()<0:
+        elapsed = _time.time() - preload_t0
+        platform.window.__lk_boot_stage = f"preload-{int(elapsed)}s"
+        if elapsed > 45:
+            last_err = str(platform.window.__lk_last_error or "")
+            raise RuntimeError(f"Preload stalled >45s (counter={embed.counter()}). {last_err[:120]}")
         await asyncio.sleep(.1)
 
     main = appdir / "assets" / "main.py"
-
-    # TODO: test for window.webkitAudioContext and block aio loop until gesture if accessing media manager play
-    # before a gesture is recorded ( touch or click )
+    platform.window.__lk_boot_stage = "preloaded"
 
     # test/wait user media interaction
     if not platform.window.MM.UME:
-
-        # now that apk is mounted we have access to font cache
-        # but we need to fill __file__ that is not yet set
         __import__(__name__).__file__ = main
-
-        # now make a prompt
         msg  = "Ready to start ! Please click/touch page"
         platform.window.infobox.innerText = msg
-        print("\n"*4, f"    * Waiting for media user engagement. {msg} *" , "\n"*4)
-
+        platform.window.__lk_boot_stage = "ume-wait"
         while not platform.window.MM.UME:
             await asyncio.sleep(.1)
 
-    # start async top level machinery if not started and add a console in any case if requested.
+    platform.window.__lk_boot_stage = "toplevel"
     await TopLevel_async_handler.start_toplevel(platform.shell, console=window.python.config.debug)
 
-    # now that apk is mounted we have access to font cache
-    # but we need to fill __file__/__name__ that are not yet set
     __import__(__name__).__file__ = main
-
 
     def ui_callback(pkg):
         platform.window.infobox.innerText = f"installing {pkg}"
 
+    platform.window.__lk_boot_stage = "source-main"
     await shell.source(main, callback=ui_callback)
 
-    # if you don't reach that step
-    # your main.py has an infinite sync loop somewhere !
-
+    platform.window.__lk_boot_done = True
+    platform.window.__lk_boot_stage = "done"
     platform.window.infobox.style.display = "none"
     platform.window.config.gui_divider = 1
     platform.window.window_resize()
     print("default.tmpl: done")
 
     shell.interactive()
+
+
+async def custom_site():
+    try:
+        await _custom_site_inner()
+    except Exception as e:
+        import traceback
+        print("LK BOOT FAILED:\\n" + traceback.format_exc())
+        try:
+            platform.window.__lk_boot_stage = "error"
+            platform.window.infobox.classList.add("boot-error")
+            platform.window.infobox.innerText = "Load error: " + str(e)[:140] + "  (Please reload or press Ctrl+F5)"
+            platform.window.infobox.style.display = "block"
+            platform.document.title = "LK ERROR: " + str(e)[:80]
+        except Exception:
+            pass
 
 asyncio.run( custom_site() )
 
@@ -153,13 +203,45 @@ config = {
     can_close : 0,
     archive : "game.2d",
     gui_debug : 2,
-    cdn : "cdn/",
+    cdn : "./cdn/",
     autorun : 0,
     PYBUILD : "3.12",
     fb_ar   :  1.77,
     fb_width : "1280",
     fb_height : "720"
 }
+
+
+window.__lk_boot_done = false;
+window.__lk_boot_stage = "js-init";
+window.__lk_last_error = "";
+(function () {
+    function recordErr(txt) {
+        if (window.__lk_boot_done) return;
+        if (!txt) return;
+        window.__lk_last_error = String(txt).slice(0, 200);
+    }
+    window.addEventListener("unhandledrejection", function (ev) {
+        console.error("LK boot unhandledrejection:", ev.reason);
+        recordErr(ev.reason && (ev.reason.message || ev.reason) || "unhandled rejection");
+        if (!window.__lk_boot_done && window.__lk_boot_stage !== "ume-wait") {
+            var ib = document.getElementById("infobox");
+            if (ib && window.__lk_boot_stage !== "error") {
+                ib.classList.add("boot-error");
+                ib.innerText = "Network/library load error: " + window.__lk_last_error.slice(0, 120) + " (Please reload)";
+                ib.style.display = "block";
+            }
+        }
+    });
+    window.addEventListener("error", function (ev) {
+        recordErr(ev.message || "script error");
+    });
+    var origConsoleError = console.error.bind(console);
+    console.error = function () {
+        try { recordErr(Array.prototype.join.call(arguments, " ")); } catch (_) {}
+        return origConsoleError.apply(null, arguments);
+    };
+})();
 
 function show_infobox() {
     // Centering is handled by CSS (left/top 50% + translate), so resizing or
@@ -177,9 +259,13 @@ function show_infobox() {
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
     <meta name="mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-capable" content="yes"/>
+    <meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate">
+    <meta http-equiv="Pragma" content="no-cache">
+    <meta name="lk-build" content="mp12">
 
 
     <link rel="icon" type="image/png" href="favicon.png" sizes="16x16">
+    <script src="cdn/peerjs.min.js"></script>
 
     <style>
         #status {
@@ -227,6 +313,15 @@ function show_infobox() {
             border-top-color: #f0c350;
             border-radius: 50%;
             animation: loaderSpin 0.8s linear infinite;
+        }
+        #infobox.boot-error {
+            white-space: normal;
+            max-width: 86vw;
+            color: #ffb4a8;
+            border-color: #e06c5a;
+        }
+        #infobox.boot-error::before {
+            display: none;
         }
         @keyframes loaderSpin {
             to { transform: rotate(360deg); }
@@ -339,6 +434,38 @@ function show_infobox() {
             cursor: pointer;
         }
 
+        /* Hidden HTML input so mobile keyboards can type room codes (pygame has no text input) */
+        #lk-code-wrap {
+            position: fixed;
+            left: 50%;
+            top: 50%;
+            transform: translate(-50%, -50%);
+            z-index: 4000;
+            opacity: 0;
+            pointer-events: none;
+            width: 1px;
+            height: 1px;
+            overflow: hidden;
+        }
+        #lk-code {
+            width: 260px;
+            height: 44px;
+            font-size: 22px;
+            letter-spacing: 6px;
+            text-transform: uppercase;
+            text-align: center;
+            font-family: monospace;
+            border: 2px solid #f0c350;
+            border-radius: 8px;
+            background: #1a1d2b;
+            color: #ffe178;
+            caret-color: #ffe178;
+        }
+        #lk-code-wrap.active {
+            opacity: 0;
+            pointer-events: none;
+        }
+
         .topright{
            position:absolute;
            top:0px;
@@ -374,7 +501,7 @@ function show_infobox() {
     <script>
 /*
         if (navigator.serviceWorker)
-            navigator.serviceWorker.register("https://pygame-web.github.io/cdn/0.9.3/pygbag0.9.3.js")
+            navigator.serviceWorker.register("./cdn/pygbag0.9.3.js")
         else
             console.warn("Service workers not supported")
 */
@@ -409,6 +536,8 @@ height="720px"
     </canvas>
 
     <div id="infobox">Loading, please wait ...</div>
+
+    <div id="lk-code-wrap"><input id="lk-code" type="text" maxlength="5" autocomplete="off" autocorrect="off" autocapitalize="characters" spellcheck="false" inputmode="text"></div>
 
     <div id=html></div>
 
@@ -556,7 +685,11 @@ frameborder="1"
       return !!(document.fullscreenElement || document.webkitFullscreenElement);
     }
 
+    let fsDismissed = false;
+
     async function enterLandscapeFullscreen() {
+      fsDismissed = true;
+      updateMobileUI();
       const el = document.documentElement;
       try {
         if (el.requestFullscreen) await el.requestFullscreen();
@@ -578,7 +711,7 @@ frameborder="1"
         fsOverlay.classList.remove("active");
       } else {
         rotateOverlay.classList.remove("active");
-        if (!inFullscreen()) {
+        if (!inFullscreen() && !fsDismissed) {
           fsOverlay.classList.add("active");
         } else {
           fsOverlay.classList.remove("active");
@@ -591,11 +724,206 @@ frameborder="1"
       );
     }
 
-    fsBtn.addEventListener("click", enterLandscapeFullscreen);
+    fsOverlay.addEventListener("click", enterLandscapeFullscreen);
     window.addEventListener("resize", updateMobileUI);
     window.addEventListener("orientationchange", updateMobileUI);
     document.addEventListener("fullscreenchange", updateMobileUI);
     updateMobileUI();
+  </script>
+
+  <!-- PeerJS WebRTC bridge for 2-player co-op (room codes, no game server) -->
+  <script>
+  (function () {
+    const events = [];
+    let peer = null;
+    let conn = null;
+    const codeInput = document.getElementById("lk-code");
+    const codeWrap = document.getElementById("lk-code-wrap");
+
+    function push(type, data) {
+      events.push({ type: type, data: data === undefined ? null : data });
+      if (events.length > 200) events.splice(0, events.length - 200);
+    }
+
+    function closeConn() {
+      if (conn) {
+        try { conn.close(); } catch (_) {}
+        conn = null;
+      }
+    }
+
+    function destroyPeer() {
+      closeConn();
+      if (peer) {
+        try { peer.destroy(); } catch (_) {}
+        peer = null;
+      }
+    }
+
+    function wire(connObj) {
+      conn = connObj;
+      conn.on("open", function () {
+        push("connected");
+      });
+      conn.on("data", function (data) {
+        push("msg", typeof data === "string" ? data : JSON.stringify(data));
+      });
+      conn.on("close", function () {
+        if (conn === connObj) {
+          conn = null;
+          push("disconnected");
+        }
+      });
+      conn.on("error", function (err) {
+        push("error", String(err && err.message ? err.message : err));
+      });
+    }
+
+    function newPeer() {
+      destroyPeer();
+      if (typeof Peer === "undefined") {
+        push("error", "Network library not loaded");
+        return null;
+      }
+      peer = new Peer(undefined, {
+        host: "0.peerjs.com",
+        port: 443,
+        path: "/",
+        secure: true,
+        debug: 0,
+        config: { iceServers: [
+          { urls: "stun:stun.l.google.com:19302" },
+          { urls: "stun:stun1.l.google.com:19302" }
+        ]}
+      });
+      peer.on("error", function (err) {
+        push("error", String(err && err.type ? err.type : (err && err.message ? err.message : err)));
+      });
+      peer.on("disconnected", function () {
+        try { if (!peer.destroyed) peer.reconnect(); } catch (_) {}
+      });
+      return peer;
+    }
+
+    window.LKNet = {
+      poll: function () {
+        if (!events.length) return "";
+        return JSON.stringify(events.splice(0, events.length));
+      },
+      create: function (code) {
+        destroyPeer();
+        if (typeof Peer === "undefined") {
+          push("error", "Network library not loaded");
+          return;
+        }
+        push("status", "creating");
+        peer = new Peer(String(code || "").toUpperCase(), {
+          host: "0.peerjs.com",
+          port: 443,
+          path: "/",
+          secure: true,
+          debug: 0,
+          config: { iceServers: [
+            { urls: "stun:stun.l.google.com:19302" },
+            { urls: "stun:stun1.l.google.com:19302" }
+          ]}
+        });
+        const p = peer;
+        p.on("open", function () {
+          if (peer !== p) return;
+          push("status", "waiting");
+          push("room", p.id);
+        });
+        p.on("connection", function (c) {
+          if (conn) { try { c.close(); } catch (_) {} return; }
+          wire(c);
+        });
+        p.on("error", function (err) {
+          push("error", String(err && err.type ? err.type : (err && err.message ? err.message : err)));
+        });
+        p.on("disconnected", function () {
+          try { if (!p.destroyed) p.reconnect(); } catch (_) {}
+        });
+      },
+      join: function (code) {
+        const p = newPeer();
+        if (!p) return;
+        push("status", "connecting");
+        const setup = function () {
+          if (peer !== p || !p.id) return;
+          const c = p.connect(code, { reliable: true, serialization: "json" });
+          wire(c);
+          setTimeout(function () {
+            if (!c.open && conn === c) {
+              push("error", "Room not found or connection timed out");
+              destroyPeer();
+              push("status", "disconnected");
+            }
+          }, 20000);
+        };
+        if (p.open) setup();
+        else p.on("open", setup);
+      },
+      leave: function () {
+        destroyPeer();
+        push("status", "idle");
+      },
+      send: function (text) {
+        if (!conn || !conn.open) return false;
+        try { conn.send(text); return true; } catch (_) { return false; }
+      },
+      focusCode: function (initial) {
+        codeInput.value = initial || "";
+        codeWrap.classList.add("active");
+        codeInput.focus();
+        try { codeInput.select(); } catch (_) {}
+      },
+      blurCode: function () {
+        codeInput.blur();
+        codeWrap.classList.remove("active");
+      },
+      getCode: function () {
+        return codeInput.value;
+      },
+      setCode: function (val) {
+        codeInput.value = val || "";
+      },
+      copyText: function (text) {
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).catch(function() {});
+          }
+        } catch (_) {}
+      },
+      inviteUrl: function (code) {
+        const u = new URL(window.location.href);
+        u.searchParams.set("room", code);
+        return u.toString();
+      },
+      roomCode: function (length) {
+        const n = Math.max(1, Math.min(16, length || 5));
+        const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        const buf = new Uint8Array(n);
+        if (window.crypto && window.crypto.getRandomValues) {
+          window.crypto.getRandomValues(buf);
+        } else {
+          for (let i = 0; i < n; i++) buf[i] = Math.floor(Math.random() * 256);
+        }
+        let out = "";
+        for (let i = 0; i < n; i++) out += alphabet[buf[i] % alphabet.length];
+        return out;
+      }
+    };
+
+    // Auto-join when opened via an invite link ?room=XXXXX
+    window.addEventListener("load", function () {
+      const params = new URLSearchParams(window.location.search);
+      const r = (params.get("room") || "").toUpperCase();
+      if (/^[A-Z0-9]{5}$/.test(r)) {
+        window.LKNet.autoJoinRoom = r;
+      }
+    });
+  })();
   </script>
 
 </body>
